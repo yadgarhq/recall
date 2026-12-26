@@ -1,5 +1,5 @@
 //! Wiring, and one decision worth naming: this service does NOT wait for
-//! `skeleton-db` to be reachable before reporting ready.
+//! `recall-db` to be reachable before reporting ready.
 //!
 //! **THAT SENTENCE WAS FALSE UNTIL `dial` v0.2.0, and the pin move is what made
 //! it true.** The twin's own boot is gated — probe, migrate, then listen (D69) —
@@ -9,7 +9,7 @@
 //! `connect_with` propagated the resolver's error before it ever reached the
 //! empty-answer branch — and the `?` on the dial below turned it into a failed
 //! boot. So the cascading outage this
-//! paragraph exists to reject is exactly what a `skeleton-db` that had not finished
+//! paragraph exists to reject is exactly what a `recall-db` that had not finished
 //! migrating produced. ADR-0532 made the boot dial lazy: the name is seeded into
 //! the balancer and dialled until an address answers, `connect` returns a
 //! channel, and the failure moves to the request — which is what the rest of
@@ -21,7 +21,7 @@
 //!
 //! **WHAT IT COSTS, stated rather than left to be found.** The readiness probe
 //! is a `tcpSocket` on the gRPC port, so this pod reports Ready as soon as it is
-//! listening. With `skeleton-db` absent that is a pod that is Ready and answers
+//! listening. With `recall-db` absent that is a pod that is Ready and answers
 //! UNAVAILABLE to EVERY RPC it serves, because this service is a facade over its
 //! twin and holds no state of its own. That is a larger share of the surface
 //! than the gateway loses when one of its two upstreams goes, and it is said
@@ -58,9 +58,9 @@
 //! Dialling or listening in cleartext instead is the silent downgrade this whole
 //! change exists to remove, so there is no path here that does it.
 
-use yadgar_skeleton::rotate;
-use yadgar_skeleton::serve;
-use yadgar_skeleton::upstream::{self, UpstreamTls, SKELETON_DB};
+use yadgar_recall::rotate;
+use yadgar_recall::serve;
+use yadgar_recall::upstream::{self, UpstreamTls, RECALL_DB};
 
 /// Boot steps that would not fit here: see the module's own note on why a
 /// binary-only module rather than more of this file.
@@ -80,7 +80,7 @@ mod boot;
 /// estate found three separate times in one week: Helm renders an unset value as
 /// `""`, so the empty case is what a nulled chart value actually produces, and it
 /// is the one an operator is most likely to hit. This repository has no
-/// exception to the rule: every knob `skeleton` reads is required, and none of them
+/// exception to the rule: every knob `recall` reads is required, and none of them
 /// treats an empty value as a declared state.
 fn env_required(key: &str) -> Result<String, String> {
     match std::env::var(key) {
@@ -98,7 +98,7 @@ fn env_required(key: &str) -> Result<String, String> {
     }
 }
 
-/// The `skeleton-db` boot refusal — and the listener's — flattened through the
+/// The `recall-db` boot refusal — and the listener's — flattened through the
 /// estate's one error-chain walker (ledger 733, ledger 740, ADR-0591) instead
 /// of a second copy.
 ///
@@ -184,18 +184,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // The HEADLESS Service name (D23). Resolving it yields every ready pod
     // address rather than one virtual IP.
-    let db_host = env_required("SKELETON_DB_HOST")?;
+    let db_host = env_required("RECALL_DB_HOST")?;
     // NAMED on the way out. A bare `?` here would print the parse error alone —
     // `invalid digit found in string`, and for the two addresses in `boot`
     // `invalid socket address syntax` — which tells an operator neither which
     // variable was wrong nor what it held. (While `main` returned `Result` it
     // was worse: Debug printed `ParseIntError { kind: InvalidDigit }` and
     // `AddrParseError(())`.)
-    let db_port: u16 = env_required("SKELETON_DB_PORT")?
+    let db_port: u16 = env_required("RECALL_DB_PORT")?
         .parse()
-        .map_err(|e| format!("SKELETON_DB_PORT is not a port number: {e}"))?;
+        .map_err(|e| format!("RECALL_DB_PORT is not a port number: {e}"))?;
 
-    // REQUIRED, NO DEFAULT (ADR-0845). `SKELETON_DB_TLS_ENABLED` is exactly "1"
+    // REQUIRED, NO DEFAULT (ADR-0845). `RECALL_DB_TLS_ENABLED` is exactly "1"
     // (TLS) or "0" (cleartext); absent or anything else refuses the boot. Every
     // server in the estate serves TLS (ledger 1294), so "0" is the explicit
     // reverted state, not a fallback: it can be flipped back on its own, and it
@@ -203,14 +203,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     //
     // `.to_string()` on the way out. It dates from when `main` returned
     // `Result` and Rust printed a bare `?` here with Debug, as
-    // `NoCaFile("SKELETON_DB")`. `main` prints Display now, so the conversion no
+    // `NoCaFile("RECALL_DB")`. `main` prints Display now, so the conversion no
     // longer changes what the operator reads; it stays as the sentence it
     // always produced.
-    let db_tls = UpstreamTls::from_env(SKELETON_DB).map_err(|e| e.to_string())?;
+    let db_tls = UpstreamTls::from_env(RECALL_DB).map_err(|e| e.to_string())?;
 
     // NO COMPILED-IN DEFAULT (ADR-0569, ADR-0925 Q-C1). Read with the rest of the
     // configuration, before the dial, so an unset, zero or out-of-range value
-    // refuses the boot naming the variable and `skeletonDb.requestTimeoutSeconds`.
+    // refuses the boot naming the variable and `recallDb.requestTimeoutSeconds`.
     let request_timeout = upstream::request_timeout_from_env().map_err(|e| e.to_string())?;
 
     // STEP 2A OF THE ROTATION-KNOB CUT-OVER (ADR-0569, ADR-0570). The document
@@ -263,7 +263,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         reresolve_secs = yadgar_dial::reresolve_interval().as_secs(),
         tls = db_tls.is_some(),
         request_timeout_secs = request_timeout.as_secs(),
-        "connected to skeleton-db"
+        "connected to recall-db"
     );
 
     boot::serve_until_drained(server, tls, channel, watch_inputs, schedule).await
@@ -338,7 +338,7 @@ mod tests {
     /// MUTATION: replace `refusal`'s body with `error.to_string()` and this
     /// fails.
     ///
-    /// The error is produced by `yadgar_skeleton::upstream::connect` — the same
+    /// The error is produced by `yadgar_recall::upstream::connect` — the same
     /// call `main` makes — given a bundle that is a real authority and a
     /// verification domain `rustls::ServerName` refuses. No dial is involved:
     /// the domain is rejected while `yadgar_dial::connect_tls` builds the
@@ -348,8 +348,8 @@ mod tests {
         let ca = MintedCa::new();
         let tls = upstream_tls(ca.path(), "not a server name");
 
-        let error = yadgar_skeleton::upstream::connect(
-            "skeleton-db",
+        let error = yadgar_recall::upstream::connect(
+            "recall-db",
             50051,
             Some(&tls),
             std::time::Duration::from_secs(30),
@@ -371,22 +371,22 @@ mod tests {
     }
 
     /// `UpstreamTls` assembled the way a DEPLOYMENT assembles it — through
-    /// `from_lookup` over the `SKELETON_DB_TLS_*` names — rather than by hand, so
+    /// `from_lookup` over the `RECALL_DB_TLS_*` names — rather than by hand, so
     /// the test cannot configure a shape `main` could never produce.
     fn upstream_tls(
         ca_file: &std::path::Path,
         domain: &str,
-    ) -> yadgar_skeleton::upstream::UpstreamTls {
+    ) -> yadgar_recall::upstream::UpstreamTls {
         let vars = [
-            ("SKELETON_DB_TLS_ENABLED".to_string(), "1".to_string()),
+            ("RECALL_DB_TLS_ENABLED".to_string(), "1".to_string()),
             (
-                "SKELETON_DB_TLS_CA_FILE".to_string(),
+                "RECALL_DB_TLS_CA_FILE".to_string(),
                 ca_file.display().to_string(),
             ),
-            ("SKELETON_DB_TLS_DOMAIN".to_string(), domain.to_string()),
+            ("RECALL_DB_TLS_DOMAIN".to_string(), domain.to_string()),
         ];
-        yadgar_skeleton::upstream::UpstreamTls::from_lookup(
-            yadgar_skeleton::upstream::SKELETON_DB,
+        yadgar_recall::upstream::UpstreamTls::from_lookup(
+            yadgar_recall::upstream::RECALL_DB,
             |key| {
                 vars.iter()
                     .find(|(k, _)| k == key)
@@ -424,12 +424,12 @@ mod tests {
             params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
             params.distinguished_name.push(
                 DnType::CommonName,
-                "yadgar-skeleton boot-refusal test authority",
+                "yadgar-recall boot-refusal test authority",
             );
             let ca = CertifiedIssuer::self_signed(params, key).expect("a self-signed authority");
 
             let path = std::env::temp_dir().join(format!(
-                "yadgar-skeleton-refusal-{}-{}.pem",
+                "yadgar-recall-refusal-{}-{}.pem",
                 std::process::id(),
                 SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));
