@@ -1981,7 +1981,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "yadgar-skeleton"
+name = "yadgar-recall"
 version = "0.1.0"
 dependencies = [
  "http",
