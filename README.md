@@ -5,11 +5,15 @@
 A `Recall` call fans out to every provider the chart registers, merges the
 candidates, reranks them through `rank`, and resolves tag names through `tag`.
 
-**Stage R2 (this release) builds the skeleton:** boot, serving TLS, the provider
-registry read from chart values (ADR-1660), and lazy dials to every provider,
-`rank` and `tag`. `Recall` answers `UNIMPLEMENTED`; the fan-out, the rerank and
-the degrade logic are R3's. The gRPC health service (`grpc.health.v1`) answers
-`SERVING`.
+Stage R2 built the skeleton: boot, serving TLS, the provider registry read
+from chart values (ADR-1660), and lazy dials to every provider, `rank` and
+`tag`. **Stage R3 (this release) serves `Recall`:** it resolves `require_tags`
+once with tag `ExpandTags`, fans out under the caller's deadline less the rank
+reserve (ADR-1663), merges by URN, cuts snippets to 1,024 bytes (ADR-1665),
+reranks through `rank`, degrades loudly when `rank` or a provider fails
+(ADR-1662), and maps the hits' tag ids once with `BatchGetTags` (ADR-1799).
+The query embedding is R4's. The gRPC health service (`grpc.health.v1`)
+answers `SERVING`.
 
 The repository was created from `yadgarhq/module-template` (ADR-1617).
 

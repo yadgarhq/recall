@@ -1,6 +1,6 @@
 //! The binary's boot (plan § R2): every registry and upstream knob is required,
-//! the dials are lazy, the health service answers SERVING, and `Recall` answers
-//! UNIMPLEMENTED until R3.
+//! the dials are lazy, the health service answers SERVING, and `Recall` is
+//! served (R3).
 //!
 //! These cases run the real binary. `tests/registry.rs` holds the same refusals
 //! at the function `main` calls; this file proves `main` calls it, and that the
@@ -13,6 +13,7 @@ use tonic::Code;
 use tonic_health::pb::health_check_response::ServingStatus;
 use tonic_health::pb::health_client::HealthClient;
 use tonic_health::pb::HealthCheckRequest;
+use yadgar_recall::pb::yadgar::common::v1::Scope;
 use yadgar_recall::pb::yadgar::recall::v1::recall_service_client::RecallServiceClient;
 use yadgar_recall::pb::yadgar::recall::v1::RecallRequest;
 
@@ -157,9 +158,10 @@ fn free_port() -> u16 {
 }
 
 /// ADR-0532: no upstream listens, and the boot still succeeds. The health
-/// service answers SERVING, and `Recall` answers UNIMPLEMENTED (R3 serves it).
+/// service answers SERVING, and `Recall` is served: the lazy dial's failure
+/// moves to the request, which answers UNAVAILABLE naming the provider (R3).
 #[tokio::test]
-async fn with_no_upstream_listening_the_boot_succeeds_serving_health_and_an_unimplemented_recall() {
+async fn with_no_upstream_listening_the_boot_succeeds_and_recall_answers_unavailable() {
     let listen = format!("127.0.0.1:{}", free_port());
     // Ports taken and released: nothing listens on them for this boot.
     let dead = [free_port(), free_port(), free_port()].map(|p| p.to_string());
@@ -196,14 +198,19 @@ async fn with_no_upstream_listening_the_boot_succeeds_serving_health_and_an_unim
 
     let mut recall = RecallServiceClient::connect(endpoint).await.unwrap();
     let error = recall
-        .recall(RecallRequest::default())
+        .recall(RecallRequest {
+            scope: Some(Scope {
+                user_id: "u1".into(),
+                project_id: "acme/a".into(),
+                ..Default::default()
+            }),
+            query: "borrow".into(),
+            ..Default::default()
+        })
         .await
-        .expect_err("Recall is a stub before R3");
-    assert_eq!(error.code(), Code::Unimplemented, "{error:?}");
-    // tonic answers UNIMPLEMENTED for ANY unrouted path, so the code alone
-    // cannot tell the stub from a server that serves no RecallService: the
-    // message is the stub's own.
-    assert_eq!(error.message(), yadgar_recall::service::NOT_YET);
+        .expect_err("no provider listens");
+    assert_eq!(error.code(), Code::Unavailable, "{error:?}");
+    assert!(error.message().contains("memory"), "{error:?}");
     booted.terminate();
 }
 
