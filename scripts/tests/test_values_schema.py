@@ -15,8 +15,9 @@ schema line). A LEAF is `{}` — no type, no enum, no default, no required. `rec
 ships no retained typed leaf today (unlike gateway's `toolsPoll.intervalSeconds`
 or the twins' `database.migrationLockTimeoutSeconds`), so nothing here is
 exempted from that rule, and `required` on any new key is explicitly OUT OF
-SCOPE for this PR — `tls.enabled` and `recallDb.tls.enabled` get `required` in
-C-SVb (ADR-0845, ADR-0857/K-8), never in D-S.
+SCOPE for this PR — `tls.enabled` and the upstream's `tls.enabled` get
+`required` in C-SVb (ADR-0845, ADR-0857/K-8), never in D-S. (R2 replaced the
+one upstream, `recallDb`, with the registry's providers, `rank` and `tag`.)
 
 THE TWO EXTRAS (keys `values.yaml` omits by design, found by grepping
 `chart/templates` for `.Values` paths `values.yaml` does not declare):
@@ -109,30 +110,60 @@ OPEN_VALUES_PATHS = ("resources", "rollingUpdate")
 # (ADR-0847), because a schema `type: string` or `enum` would pre-empt the
 # named refusal a bare `off` needs — YAML reads it as `false` (coordinator
 # convention item 1). BOOLEAN_SWITCHES is the typed subset.
-REQUIRED_NO_DEFAULT = ("tls.enabled", "recallDb.tls.enabled", "tls.clientAuth")
-BOOLEAN_SWITCHES = ("tls.enabled", "recallDb.tls.enabled")
+#
+# R2 (ADR-1660): every upstream's `tls.enabled` joins the set — `memory` (the
+# one provider `values.yaml` ships), `rank` and `tag` — for the reason
+# `recallDb.tls.enabled` was in it before R2 deleted that block.
+UPSTREAM_TLS_SWITCHES = (
+    "providers.memory.tls.enabled",
+    "rank.tls.enabled",
+    "tag.tls.enabled",
+)
+REQUIRED_NO_DEFAULT = ("tls.enabled", *UPSTREAM_TLS_SWITCHES, "tls.clientAuth")
+BOOLEAN_SWITCHES = ("tls.enabled", *UPSTREAM_TLS_SWITCHES)
 
 # THE TYPED, BOUNDED, REQUIRED LEAVES THAT DO SHIP A DEFAULT. Each is
 # `type: integer` with a `minimum` and `maximum`, and its parent lists it under
 # `required`. Unlike REQUIRED_NO_DEFAULT each IS in `chart/values.yaml` (an
 # explicit value, never compiled in).
 #
-# `recallDb.requestTimeoutSeconds` (ADR-0925 Q-C1, ledger 1490; default 14 under
-# ADR-1006): the bounds are `yadgar_dial`'s `min_request_timeout()` and
-# `max_request_timeout()`; `tests/chart_request_timeout.rs` holds them to the
-# pinned crate.
+# Each upstream's `requestTimeoutSeconds` (ADR-0925 Q-C1; default 15, plan
+# "Request bounds"): the bounds are `yadgar_dial`'s `min_request_timeout()`
+# and `max_request_timeout()`; `tests/chart_request_timeout.rs` holds them to
+# the pinned crate. `providerLimit` (1-50) and `rank.reserveMilliseconds`
+# (0-10000, ADR-1663) are the registry's two bounds (recall R2).
 #
 # `server.limits.*` (ADR-1006): the bounds are `yadgar_lifecycle`'s
 # `ServerLimits::*` ranges; `tests/chart_server_limits.rs` holds them to the
 # pinned crate.
 REQUIRED_BOUNDED_INTEGER = {
-    "recallDb.requestTimeoutSeconds": (14, 59),
+    "providers.memory.requestTimeoutSeconds": (14, 59),
+    "rank.requestTimeoutSeconds": (14, 59),
+    "tag.requestTimeoutSeconds": (14, 59),
+    "providerLimit": (1, 50),
+    "rank.reserveMilliseconds": (0, 10000),
     "server.limits.maxConcurrentStreams": (1, 10000),
     "server.limits.keepaliveIntervalSeconds": (1, 3600),
     "server.limits.keepaliveTimeoutSeconds": (1, 600),
     "server.limits.maxHeaderListBytes": (1024, 1048576),
     "server.limits.maxConnectionAgeSeconds": (1, 86400),
 }
+
+# THE ONE TYPED LEAF THAT IS NEITHER A SWITCH NOR A BOUNDED INTEGER (R2):
+# `providerOrder`, the registration order (ADR-1660). A list of unique names
+# matching the provider-name pattern, at least one, required at the root.
+PROVIDER_NAME_PATTERN = "^[a-z][a-z0-9-]{0,31}$"
+TYPED_LEAVES = {
+    "providerOrder": {
+        "type": "array",
+        "minItems": 1,
+        "uniqueItems": True,
+        "items": {"type": "string", "pattern": PROVIDER_NAME_PATTERN},
+    },
+}
+
+# THE ROOT'S `required` (R2): the two registry keys.
+ROOT_REQUIRED = ["providerOrder", "providerLimit"]
 
 
 def helm(*arguments: str) -> subprocess.CompletedProcess[str]:
@@ -148,7 +179,7 @@ def helm(*arguments: str) -> subprocess.CompletedProcess[str]:
 
 def render(*arguments: str) -> subprocess.CompletedProcess[str]:
     # `-f CI_VALUES` FIRST, ALWAYS, WHEN THE FILE EXISTS (ADR-0845, C-SVb):
-    # `tls.enabled` and `recallDb.tls.enabled` carry no default any more, and
+    # `tls.enabled` and each upstream's `tls.enabled` carry no default, and
     # this chart's own `ci/values.yaml` is the one place that states the
     # baseline every other render in this file renders against — the same
     # contract `chart_values_override.py` documents for the shared
@@ -242,12 +273,15 @@ def leaf_type_violations(node: dict, prefix: str = "") -> list[str]:
     BOOLEAN_SWITCHES, and `required` naming REQUIRED_NO_DEFAULT keys. PURE.
     """
     violations = []
+    typed = set(BOOLEAN_SWITCHES) | set(REQUIRED_BOUNDED_INTEGER) | set(TYPED_LEAVES)
     for key in ("type", "enum", "default"):
-        if key in node and prefix not in BOOLEAN_SWITCHES and prefix not in REQUIRED_BOUNDED_INTEGER:
+        if key in node and prefix not in typed:
             violations.append(key)
     if "required" in node:
         required_paths = {f"{prefix}.{name}" if prefix else name for name in node["required"]}
-        if not required_paths <= set(REQUIRED_NO_DEFAULT) | set(REQUIRED_BOUNDED_INTEGER):
+        if not required_paths <= set(REQUIRED_NO_DEFAULT) | set(REQUIRED_BOUNDED_INTEGER) | set(
+            TYPED_LEAVES
+        ):
             violations.append("required")
     for key, subschema in (node.get("properties") or {}).items():
         subprefix = f"{prefix}.{key}" if prefix else key
@@ -298,7 +332,7 @@ def test_the_extras_are_leaves_inside_closed_blocks():
 def test_no_type_enum_default_or_required_anywhere():
     schema = load_schema()
     assert "type" not in schema
-    assert "required" not in schema
+    assert schema["required"] == ROOT_REQUIRED
     assert leaf_type_violations(schema) == []
 
 
@@ -310,7 +344,12 @@ def test_the_retained_leaves_are_untyped_task_ships_none():
     """
     schema = load_schema()
     for path in schema_leaves(schema["properties"]):
-        if path in RESERVED or path in BOOLEAN_SWITCHES or path in REQUIRED_BOUNDED_INTEGER:
+        if (
+            path in RESERVED
+            or path in BOOLEAN_SWITCHES
+            or path in REQUIRED_BOUNDED_INTEGER
+            or path in TYPED_LEAVES
+        ):
             continue
         leaf = schema
         for step in path.split("."):
@@ -331,6 +370,26 @@ def test_the_request_timeout_is_a_bounded_required_integer():
             "maximum": maximum,
         }, path
         assert leaf_key in cursor.get("required", []), path
+
+
+def test_the_typed_leaves_carry_their_shapes_and_are_required():
+    schema = load_schema()
+    for path, shape in TYPED_LEAVES.items():
+        assert schema["properties"][path] == shape, path
+        assert path in schema["required"], path
+
+
+def test_any_other_provider_block_has_memorys_shape():
+    """`providers` closes on `memory` by name and on every other valid name by
+    `patternProperties`, so a `wiki` block an adopter adds is held to the
+    same keys, types and bounds `memory` is — and nothing else is admitted.
+    `leaf_type_violations` walks `properties` only, so this is the census of
+    the pattern half."""
+    providers = load_schema()["properties"]["providers"]
+    assert providers["additionalProperties"] is False
+    assert providers["patternProperties"] == {
+        PROVIDER_NAME_PATTERN: providers["properties"]["memory"]
+    }
 
 
 def test_the_boolean_switches_are_typed_boolean():
@@ -439,7 +498,7 @@ def test_two_levels_down_typo_is_refused_by_name(tmp_path):
     assert "namespac" in result.stderr
 
 
-# ── RED CASES: `tls.enabled` AND `recallDb.tls.enabled` CARRY NO DEFAULT (ADR-0845) ──
+# ── RED CASES: `tls.enabled` AND EACH UPSTREAM'S `tls.enabled` CARRY NO DEFAULT (ADR-0845) ──
 #
 # Schema refusals below assert the stable WRAPPER sentence plus the key and
 # its path segment only, never helm's per-leaf wording — measured identical
@@ -450,14 +509,25 @@ def test_two_levels_down_typo_is_refused_by_name(tmp_path):
 SCHEMA_REFUSAL_WRAPPER = "values don't meet the specifications of the schema(s)"
 
 
+def nested(path: str, value) -> dict:
+    """`a.b.c` and a value as the nested mapping a values file writes. PURE."""
+    body = value
+    for step in reversed(path.split(".")):
+        body = {step: body}
+    return body
+
+
 @pytest.mark.parametrize(
-    ("key", "parent", "var"),
-    [("tls", "tls", "LISTEN_TLS_ENABLED"), ("recallDb", "recallDb.tls", "RECALL_DB_TLS_ENABLED")],
+    ("key", "parent"),
+    [
+        ("tls", "tls"),
+        ("providers.memory", "providers.memory.tls"),
+        ("rank", "rank.tls"),
+        ("tag", "tag.tls"),
+    ],
 )
-def test_enabled_wrong_type_is_refused_by_the_schema_naming_key_and_path(
-    tmp_path, key, parent, var
-):
-    body = {key: {"enabled": "true"}} if key == "tls" else {"recallDb": {"tls": {"enabled": "true"}}}
+def test_enabled_wrong_type_is_refused_by_the_schema_naming_key_and_path(tmp_path, key, parent):
+    body = nested(f"{parent}.enabled", "true")
     result = render("-f", values_file(tmp_path, f"wt-{key}", body))
     assert result.returncode != 0, result.stdout
     assert SCHEMA_REFUSAL_WRAPPER in result.stderr, result.stderr
@@ -465,7 +535,7 @@ def test_enabled_wrong_type_is_refused_by_the_schema_naming_key_and_path(
     assert parent.split(".")[-1] in result.stderr or parent in result.stderr
 
 
-@pytest.mark.parametrize("path", ["tls", "recallDb"])
+@pytest.mark.parametrize("path", ["tls", "providers.memory.tls", "rank.tls", "tag.tls"])
 def test_enabled_null_is_refused_by_the_schema_naming_the_key(tmp_path, path):
     """`enabled: null` is NOT the same shape as the whole block set to null,
     below: `values.yaml` carries no default for `enabled` any more, so
@@ -474,12 +544,12 @@ def test_enabled_null_is_refused_by_the_schema_naming_the_key(tmp_path, path):
     merged values as a value, and the schema refuses it as the wrong type
     rather than as a missing key.
     """
-    body = {"tls": {"enabled": None}} if path == "tls" else {"recallDb": {"tls": {"enabled": None}}}
+    body = nested(f"{path}.enabled", None)
     result = render("-f", values_file(tmp_path, f"null-{path}", body))
     assert result.returncode != 0, result.stdout
     assert SCHEMA_REFUSAL_WRAPPER in result.stderr, result.stderr
     assert "enabled" in result.stderr
-    assert path in result.stderr
+    assert path.split(".")[0] in result.stderr
 
 
 def test_tls_block_null_is_refused_naming_tls_by_the_render_check(tmp_path):
@@ -493,15 +563,37 @@ def test_tls_block_null_is_refused_naming_tls_by_the_render_check(tmp_path):
     assert "`tls` is absent from the values, so `tls.enabled` cannot be read" in result.stderr
 
 
-def test_recall_db_tls_block_null_is_refused_naming_recall_db_tls_by_the_render_check(tmp_path):
-    result = render(
-        "-f", values_file(tmp_path, "recalldb-tls-null-block", "recallDb:\n  tls:\n")
+@pytest.mark.parametrize(
+    ("key", "body"),
+    [
+        ("providers.memory", "providers:\n  memory:\n    tls:\n"),
+        ("rank", "rank:\n  tls:\n"),
+        ("tag", "tag:\n  tls:\n"),
+    ],
+)
+def test_an_upstream_tls_block_null_is_refused_naming_it_by_the_render_check(
+    tmp_path, key, body
+):
+    """`tls:` with no value deletes the upstream's whole `tls` block, which
+    the schema does not require, so the render check's map guard names it."""
+    copy = tmp_path / "chart"
+    shutil.copytree(CHART, copy)
+    schema = json.loads((copy / "values.schema.json").read_text())
+    # The schema would refuse the missing `enabled` first; drop that so the
+    # render check is the one under test.
+    for block in (
+        schema["properties"]["providers"]["properties"]["memory"],
+        schema["properties"]["rank"],
+        schema["properties"]["tag"],
+    ):
+        block["properties"]["tls"].pop("required", None)
+    (copy / "values.schema.json").write_text(json.dumps(schema))
+    result = helm(
+        "template", "x", str(copy), "-f", str(CI_VALUES), "-f",
+        values_file(tmp_path, f"{key}-tls-null", body),
     )
     assert result.returncode != 0, result.stdout
-    assert (
-        "`recallDb.tls.enabled` cannot be read" in result.stderr
-        or "`recallDb.tls` is absent" in result.stderr
-    )
+    assert f"`{key}.tls` must be a map" in result.stderr, result.stderr
 
 
 def test_tls_not_a_map_is_refused_naming_tls_by_the_render_check(tmp_path):
@@ -530,14 +622,17 @@ def deployment_env(stdout: str) -> dict[str, str]:
 def test_k1_unconditional_render_matches_the_switch(tmp_path, enabled):
     body = {
         "tls": {"enabled": enabled, "clientAuth": "off"},
-        "recallDb": {"tls": {"enabled": enabled}},
+        "providers": {"memory": {"tls": {"enabled": enabled}}},
+        "rank": {"tls": {"enabled": enabled}},
+        "tag": {"tls": {"enabled": enabled}},
     }
     result = render("-f", values_file(tmp_path, f"k1-{enabled}", body))
     assert result.returncode == 0, result.stderr
     env = deployment_env(result.stdout)
     want = "1" if enabled else "0"
     assert env["LISTEN_TLS_ENABLED"] == want, env
-    assert env["RECALL_DB_TLS_ENABLED"] == want, env
+    for var in ("PROVIDER_MEMORY_TLS_ENABLED", "RANK_TLS_ENABLED", "TAG_TLS_ENABLED"):
+        assert env[var] == want, (var, env)
     # B-U5: the mode renders UNCONDITIONALLY too — the binary refuses its
     # absence whether or not TLS is on.
     assert env["LISTEN_TLS_CLIENT_AUTH"] == "off", env
@@ -563,7 +658,7 @@ def without_ci_values(*arguments: str) -> subprocess.CompletedProcess[str]:
 
 
 def test_client_auth_absent_is_refused_by_the_schema_naming_the_key(tmp_path):
-    body = {"tls": {"enabled": True}, "recallDb": {"tls": {"enabled": True}}}
+    body = {"tls": {"enabled": True}, "providers": {"memory": {"tls": {"enabled": True}}}, "rank": {"tls": {"enabled": True}}, "tag": {"tls": {"enabled": True}}}
     result = without_ci_values("-f", values_file(tmp_path, "ca-absent", body))
     assert result.returncode != 0, result.stdout
     assert SCHEMA_REFUSAL_WRAPPER in result.stderr, result.stderr
@@ -580,7 +675,7 @@ def test_client_auth_absent_is_refused_by_the_render_check_where_no_schema_runs(
     schema = json.loads((copy / "values.schema.json").read_text())
     schema["properties"]["tls"]["required"] = ["enabled"]
     (copy / "values.schema.json").write_text(json.dumps(schema))
-    body = {"tls": {"enabled": True}, "recallDb": {"tls": {"enabled": True}}}
+    body = {"tls": {"enabled": True}, "providers": {"memory": {"tls": {"enabled": True}}}, "rank": {"tls": {"enabled": True}}, "tag": {"tls": {"enabled": True}}}
     result = helm("template", "x", str(copy), "-f", values_file(tmp_path, "ca-absent-k1", body))
     assert result.returncode != 0, result.stdout
     assert "`tls.clientAuth` is absent" in result.stderr
@@ -788,7 +883,13 @@ def test_dropping_tls_required_degrades_the_bare_lint_message(tmp_path):
     shutil.copytree(CHART, copy)
     schema = json.loads((copy / "values.schema.json").read_text())
     schema["properties"]["tls"]["required"] = []
-    schema["properties"]["recallDb"]["properties"]["tls"]["required"] = []
+    for block in (
+        schema["properties"]["providers"]["properties"]["memory"],
+        schema["properties"]["providers"]["patternProperties"]["^[a-z][a-z0-9-]{0,31}$"],
+        schema["properties"]["rank"],
+        schema["properties"]["tag"],
+    ):
+        block["properties"]["tls"]["required"] = []
     (copy / "values.schema.json").write_text(json.dumps(schema))
 
     result = subprocess.run(

@@ -7,16 +7,17 @@
 # chart's defaults need.
 #
 # A CHART WITH NO SUCH FILE SEES NO DIFFERENCE, which is why this file exists
-# at all rather than widening `chart/values.yaml`'s own defaults: the two keys
+# at all rather than widening `chart/values.yaml`'s own defaults: the keys
 # below carry NO default in the shipped chart (ADR-0845, C-SVb), so a gate
 # that renders or lints offline with no override would refuse every such
 # render for a contract it was never told about.
 #
-# tls.enabled, recallDb.tls.enabled: ADR-0845 deleted the binary's compiled-in
-# default for both `LISTEN_TLS_ENABLED` and `RECALL_DB_TLS_ENABLED`, and
-# `chart/values.schema.json` marks both `required` to match. `true` is chosen
-# over `false` for both because it is the NEUTRAL choice for every other gate
-# in this file: `tls.certSecret` and `recallDb.tls.caSecret` already ship real
+# tls.enabled and each upstream's tls.enabled (providers.memory, rank, tag):
+# ADR-0845 deleted the binary's compiled-in default for `LISTEN_TLS_ENABLED` and
+# every `<PREFIX>_TLS_ENABLED`, and `chart/values.schema.json` marks them
+# `required` to match. `true` is chosen over `false` because it is the NEUTRAL
+# choice for every other gate in this file: `tls.certSecret` and each
+# upstream's `tls.caSecret` already ship real
 # Secret names in `chart/values.yaml` regardless of these flags, so turning
 # TLS on costs nothing else to coalesce, and it is the shape every offline
 # render in the estate is measured against (the card's own golden render,
@@ -31,6 +32,13 @@
 tls:
   enabled: true
   clientAuth: "off"
-recallDb:
+providers:
+  memory:
+    tls:
+      enabled: true
+rank:
+  tls:
+    enabled: true
+tag:
   tls:
     enabled: true

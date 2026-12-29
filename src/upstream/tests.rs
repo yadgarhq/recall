@@ -14,12 +14,15 @@
 
 use super::*;
 
+/// The prefix these cases read under: the one provider the chart ships.
+const PREFIX: &str = "PROVIDER_MEMORY";
+
 /// The values below are SENTINELS: nothing in `upstream.rs` could produce
 /// either of them, so a test that sees one saw it travel from the lookup.
 const SENTINEL_CA: &str = "/etc/yadgar/aardvark-9f3c/bundle.pem";
 const SENTINEL_CLIENT_CERT: &str = "/etc/yadgar/aardvark-9f3c/recall-caller.pem";
 const SENTINEL_CLIENT_KEY: &str = "/etc/yadgar/aardvark-9f3c/recall-caller-key.pem";
-const SENTINEL_DOMAIN: &str = "recall-db.verified-as-this.invalid";
+const SENTINEL_DOMAIN: &str = "memory.verified-as-this.invalid";
 
 /// Any value inside dial's accepted range; these tests are about WHICH dial runs, not
 /// how long it would wait.
@@ -39,23 +42,20 @@ fn lookup<'a>(pairs: &'a [(&'static str, &'static str)]) -> impl Fn(&str) -> Opt
 /// value outside "1"/"0", naming the knob.
 #[test]
 fn absent_tls_enabled_is_refused() {
-    let error = UpstreamTls::from_lookup(RECALL_DB, lookup(&[])).unwrap_err();
-    assert!(matches!(
-        error,
-        TlsConfigError::EnabledNotBoolean(RECALL_DB, _)
-    ));
+    let error = UpstreamTls::from_lookup(PREFIX, lookup(&[])).unwrap_err();
+    assert!(matches!(error, TlsConfigError::EnabledNotBoolean(_, _)));
     let message = error.to_string();
     // The refusal's own text is not interpolated into the assertion message
     // (CodeQL's cleartext-logging query flags that shape): the assertion
     // already fails loudly enough naming what was expected, and `cargo
     // test`'s own failure output prints `error`/`message` in full regardless.
     assert!(
-        message.contains("RECALL_DB_TLS_ENABLED"),
-        "the refusal must name the variable RECALL_DB_TLS_ENABLED"
+        message.contains("PROVIDER_MEMORY_TLS_ENABLED"),
+        "the refusal must name the variable PROVIDER_MEMORY_TLS_ENABLED"
     );
     assert!(
-        message.contains("recallDb.tls.enabled"),
-        "the refusal must name the chart key recallDb.tls.enabled"
+        message.contains("`providers.<name>.tls`"),
+        "the refusal must name where the chart renders it"
     );
 }
 
@@ -64,10 +64,10 @@ fn absent_tls_enabled_is_refused() {
 /// renders `""`, which is what an operator is most likely to hit.
 #[test]
 fn an_empty_tls_enabled_is_refused_and_named_differently_from_absent() {
-    let empty = UpstreamTls::from_lookup(RECALL_DB, lookup(&[("RECALL_DB_TLS_ENABLED", "")]))
+    let empty = UpstreamTls::from_lookup(PREFIX, lookup(&[("PROVIDER_MEMORY_TLS_ENABLED", "")]))
         .unwrap_err()
         .to_string();
-    let absent = UpstreamTls::from_lookup(RECALL_DB, lookup(&[]))
+    let absent = UpstreamTls::from_lookup(PREFIX, lookup(&[]))
         .unwrap_err()
         .to_string();
     assert!(
@@ -83,11 +83,11 @@ fn an_empty_tls_enabled_is_refused_and_named_differently_from_absent() {
 #[test]
 fn a_ca_bundle_alone_with_the_flag_explicitly_off_does_not_enable_tls() {
     let vars = [
-        ("RECALL_DB_TLS_ENABLED", "0"),
-        ("RECALL_DB_TLS_CA_FILE", SENTINEL_CA),
+        ("PROVIDER_MEMORY_TLS_ENABLED", "0"),
+        ("PROVIDER_MEMORY_TLS_CA_FILE", SENTINEL_CA),
     ];
     assert_eq!(
-        UpstreamTls::from_lookup(RECALL_DB, lookup(&vars)).unwrap(),
+        UpstreamTls::from_lookup(PREFIX, lookup(&vars)).unwrap(),
         None
     );
 }
@@ -99,13 +99,13 @@ fn a_ca_bundle_alone_with_the_flag_explicitly_off_does_not_enable_tls() {
 fn anything_but_zero_or_one_is_refused() {
     for value in ["false", "no", "true", "yes", "2", "", " "] {
         let vars = [
-            ("RECALL_DB_TLS_ENABLED", value),
-            ("RECALL_DB_TLS_CA_FILE", SENTINEL_CA),
+            ("PROVIDER_MEMORY_TLS_ENABLED", value),
+            ("PROVIDER_MEMORY_TLS_CA_FILE", SENTINEL_CA),
         ];
         assert!(
             matches!(
-                UpstreamTls::from_lookup(RECALL_DB, lookup(&vars)),
-                Err(TlsConfigError::EnabledNotBoolean(RECALL_DB, _))
+                UpstreamTls::from_lookup(PREFIX, lookup(&vars)),
+                Err(TlsConfigError::EnabledNotBoolean(_, _))
             ),
             "{value:?} must be refused, not treated as off"
         );
@@ -118,20 +118,20 @@ fn anything_but_zero_or_one_is_refused() {
 #[test]
 fn asking_for_tls_without_a_ca_bundle_is_an_error() {
     for vars in [
-        vec![("RECALL_DB_TLS_ENABLED", "1")],
+        vec![("PROVIDER_MEMORY_TLS_ENABLED", "1")],
         vec![
-            ("RECALL_DB_TLS_ENABLED", "1"),
-            ("RECALL_DB_TLS_CA_FILE", ""),
+            ("PROVIDER_MEMORY_TLS_ENABLED", "1"),
+            ("PROVIDER_MEMORY_TLS_CA_FILE", ""),
         ],
         vec![
-            ("RECALL_DB_TLS_ENABLED", "1"),
-            ("RECALL_DB_TLS_CA_FILE", "   "),
+            ("PROVIDER_MEMORY_TLS_ENABLED", "1"),
+            ("PROVIDER_MEMORY_TLS_CA_FILE", "   "),
         ],
     ] {
         assert!(
             matches!(
-                UpstreamTls::from_lookup(RECALL_DB, lookup(&vars)),
-                Err(TlsConfigError::NoCaFile("RECALL_DB"))
+                UpstreamTls::from_lookup(PREFIX, lookup(&vars)),
+                Err(TlsConfigError::NoCaFile(ref p)) if p == PREFIX
             ),
             "{vars:?} must be refused, not silently downgraded"
         );
@@ -143,11 +143,11 @@ fn asking_for_tls_without_a_ca_bundle_is_an_error() {
 #[test]
 fn the_bundle_and_the_domain_both_arrive() {
     let vars = [
-        ("RECALL_DB_TLS_ENABLED", "1"),
-        ("RECALL_DB_TLS_CA_FILE", SENTINEL_CA),
-        ("RECALL_DB_TLS_DOMAIN", SENTINEL_DOMAIN),
+        ("PROVIDER_MEMORY_TLS_ENABLED", "1"),
+        ("PROVIDER_MEMORY_TLS_CA_FILE", SENTINEL_CA),
+        ("PROVIDER_MEMORY_TLS_DOMAIN", SENTINEL_DOMAIN),
     ];
-    let tls = UpstreamTls::from_lookup(RECALL_DB, lookup(&vars))
+    let tls = UpstreamTls::from_lookup(PREFIX, lookup(&vars))
         .unwrap()
         .expect("a flag and a bundle enable TLS");
     assert_eq!(tls.ca_file(), Path::new(SENTINEL_CA));
@@ -159,10 +159,10 @@ fn the_bundle_and_the_domain_both_arrive() {
 #[test]
 fn the_domain_is_optional() {
     let vars = [
-        ("RECALL_DB_TLS_ENABLED", "1"),
-        ("RECALL_DB_TLS_CA_FILE", SENTINEL_CA),
+        ("PROVIDER_MEMORY_TLS_ENABLED", "1"),
+        ("PROVIDER_MEMORY_TLS_CA_FILE", SENTINEL_CA),
     ];
-    let tls = UpstreamTls::from_lookup(RECALL_DB, lookup(&vars))
+    let tls = UpstreamTls::from_lookup(PREFIX, lookup(&vars))
         .unwrap()
         .expect("a flag and a bundle enable TLS");
     assert_eq!(tls.domain(), None);
@@ -170,7 +170,7 @@ fn the_domain_is_optional() {
 
 /// A host that resolves to nothing, so the only thing either dial can
 /// report is WHICH dial it was.
-const UNRESOLVABLE: &str = "recall-db-no-such-host-4b7e02.invalid";
+const UNRESOLVABLE: &str = "memory-no-such-host-4b7e02.invalid";
 
 /// THE ARGUMENT IS NOT DECORATION. A `connect` that accepted `Some(tls)`
 /// and called `yadgar_dial::connect` anyway would pass every test above —
@@ -193,10 +193,10 @@ const UNRESOLVABLE: &str = "recall-db-no-such-host-4b7e02.invalid";
 #[tokio::test]
 async fn a_tls_dial_goes_through_connect_tls_and_not_through_connect() {
     let vars = [
-        ("RECALL_DB_TLS_ENABLED", "1"),
-        ("RECALL_DB_TLS_CA_FILE", SENTINEL_CA),
+        ("PROVIDER_MEMORY_TLS_ENABLED", "1"),
+        ("PROVIDER_MEMORY_TLS_CA_FILE", SENTINEL_CA),
     ];
-    let tls = UpstreamTls::from_lookup(RECALL_DB, lookup(&vars))
+    let tls = UpstreamTls::from_lookup(PREFIX, lookup(&vars))
         .unwrap()
         .unwrap();
 
@@ -212,7 +212,7 @@ async fn a_tls_dial_goes_through_connect_tls_and_not_through_connect() {
 /// The other direction, so the case above cannot start passing because
 /// everything became TLS.
 ///
-/// **AN ABSENT `recall-db` IS NO LONGER A FAILED DIAL, and this case is
+/// **AN ABSENT UPSTREAM IS NO LONGER A FAILED DIAL, and this case is
 /// where the pin move to `dial` v0.2.0 announced itself.** It asserted
 /// `BalanceError::Dns` and went RED on the bump. ADR-0532 made the boot dial
 /// lazy: a name with no Service behind it yet is seeded into the balancer
@@ -234,10 +234,10 @@ async fn a_tls_dial_goes_through_connect_tls_and_not_through_connect() {
 #[tokio::test]
 async fn a_cleartext_dial_reads_no_bundle() {
     let vars = [
-        ("RECALL_DB_TLS_ENABLED", "1"),
-        ("RECALL_DB_TLS_CA_FILE", SENTINEL_CA),
+        ("PROVIDER_MEMORY_TLS_ENABLED", "1"),
+        ("PROVIDER_MEMORY_TLS_CA_FILE", SENTINEL_CA),
     ];
-    let tls = UpstreamTls::from_lookup(RECALL_DB, lookup(&vars))
+    let tls = UpstreamTls::from_lookup(PREFIX, lookup(&vars))
         .unwrap()
         .unwrap();
 
@@ -264,13 +264,13 @@ fn another_upstreams_variables_do_not_configure_this_one() {
         ("IAM_TLS_ENABLED", "1"),
         ("IAM_TLS_CA_FILE", SENTINEL_CA),
         ("TLS_ENABLED", "1"),
-        // `RECALL_DB_TLS_ENABLED` stated explicitly, off — ADR-0845 leaves it
+        // `PROVIDER_MEMORY_TLS_ENABLED` stated explicitly, off — ADR-0845 leaves it
         // no default to fall into, so proving isolation needs a value rather
         // than absence.
-        ("RECALL_DB_TLS_ENABLED", "0"),
+        ("PROVIDER_MEMORY_TLS_ENABLED", "0"),
     ];
     assert_eq!(
-        UpstreamTls::from_lookup(RECALL_DB, lookup(&vars)).unwrap(),
+        UpstreamTls::from_lookup(PREFIX, lookup(&vars)).unwrap(),
         None
     );
 }
@@ -280,10 +280,10 @@ fn another_upstreams_variables_do_not_configure_this_one() {
 #[test]
 fn no_client_certificate_is_the_default() {
     let vars = [
-        ("RECALL_DB_TLS_ENABLED", "1"),
-        ("RECALL_DB_TLS_CA_FILE", SENTINEL_CA),
+        ("PROVIDER_MEMORY_TLS_ENABLED", "1"),
+        ("PROVIDER_MEMORY_TLS_CA_FILE", SENTINEL_CA),
     ];
-    let tls = UpstreamTls::from_lookup(RECALL_DB, lookup(&vars))
+    let tls = UpstreamTls::from_lookup(PREFIX, lookup(&vars))
         .unwrap()
         .expect("a flag and a bundle enable TLS");
     assert_eq!(tls.client_certificate_file(), None);
@@ -297,12 +297,12 @@ fn no_client_certificate_is_the_default() {
 #[test]
 fn the_client_certificate_and_its_key_both_arrive() {
     let vars = [
-        ("RECALL_DB_TLS_ENABLED", "1"),
-        ("RECALL_DB_TLS_CA_FILE", SENTINEL_CA),
-        ("RECALL_DB_TLS_CLIENT_CERT_FILE", SENTINEL_CLIENT_CERT),
-        ("RECALL_DB_TLS_CLIENT_KEY_FILE", SENTINEL_CLIENT_KEY),
+        ("PROVIDER_MEMORY_TLS_ENABLED", "1"),
+        ("PROVIDER_MEMORY_TLS_CA_FILE", SENTINEL_CA),
+        ("PROVIDER_MEMORY_TLS_CLIENT_CERT_FILE", SENTINEL_CLIENT_CERT),
+        ("PROVIDER_MEMORY_TLS_CLIENT_KEY_FILE", SENTINEL_CLIENT_KEY),
     ];
-    let tls = UpstreamTls::from_lookup(RECALL_DB, lookup(&vars))
+    let tls = UpstreamTls::from_lookup(PREFIX, lookup(&vars))
         .unwrap()
         .expect("a flag and a bundle enable TLS");
     assert_eq!(
@@ -318,23 +318,23 @@ fn the_client_certificate_and_its_key_both_arrive() {
 #[test]
 fn half_a_client_identity_is_refused() {
     let cert_only = [
-        ("RECALL_DB_TLS_ENABLED", "1"),
-        ("RECALL_DB_TLS_CA_FILE", SENTINEL_CA),
-        ("RECALL_DB_TLS_CLIENT_CERT_FILE", SENTINEL_CLIENT_CERT),
+        ("PROVIDER_MEMORY_TLS_ENABLED", "1"),
+        ("PROVIDER_MEMORY_TLS_CA_FILE", SENTINEL_CA),
+        ("PROVIDER_MEMORY_TLS_CLIENT_CERT_FILE", SENTINEL_CLIENT_CERT),
     ];
     assert!(matches!(
-        UpstreamTls::from_lookup(RECALL_DB, lookup(&cert_only)),
-        Err(TlsConfigError::ClientCertificateWithoutKey(RECALL_DB))
+        UpstreamTls::from_lookup(PREFIX, lookup(&cert_only)),
+        Err(TlsConfigError::ClientCertificateWithoutKey(ref p)) if p == PREFIX
     ));
 
     let key_only = [
-        ("RECALL_DB_TLS_ENABLED", "1"),
-        ("RECALL_DB_TLS_CA_FILE", SENTINEL_CA),
-        ("RECALL_DB_TLS_CLIENT_KEY_FILE", SENTINEL_CLIENT_KEY),
+        ("PROVIDER_MEMORY_TLS_ENABLED", "1"),
+        ("PROVIDER_MEMORY_TLS_CA_FILE", SENTINEL_CA),
+        ("PROVIDER_MEMORY_TLS_CLIENT_KEY_FILE", SENTINEL_CLIENT_KEY),
     ];
     assert!(matches!(
-        UpstreamTls::from_lookup(RECALL_DB, lookup(&key_only)),
-        Err(TlsConfigError::ClientKeyWithoutCertificate(RECALL_DB))
+        UpstreamTls::from_lookup(PREFIX, lookup(&key_only)),
+        Err(TlsConfigError::ClientKeyWithoutCertificate(ref p)) if p == PREFIX
     ));
 }
 
@@ -345,12 +345,12 @@ fn half_a_client_identity_is_refused() {
 #[test]
 fn an_empty_client_path_is_the_same_as_an_unset_one() {
     let vars = [
-        ("RECALL_DB_TLS_ENABLED", "1"),
-        ("RECALL_DB_TLS_CA_FILE", SENTINEL_CA),
-        ("RECALL_DB_TLS_CLIENT_CERT_FILE", "  "),
-        ("RECALL_DB_TLS_CLIENT_KEY_FILE", ""),
+        ("PROVIDER_MEMORY_TLS_ENABLED", "1"),
+        ("PROVIDER_MEMORY_TLS_CA_FILE", SENTINEL_CA),
+        ("PROVIDER_MEMORY_TLS_CLIENT_CERT_FILE", "  "),
+        ("PROVIDER_MEMORY_TLS_CLIENT_KEY_FILE", ""),
     ];
-    let tls = UpstreamTls::from_lookup(RECALL_DB, lookup(&vars))
+    let tls = UpstreamTls::from_lookup(PREFIX, lookup(&vars))
         .unwrap()
         .expect("a flag and a bundle enable TLS");
     assert_eq!(tls.client_certificate_file(), None);
@@ -363,12 +363,12 @@ fn an_empty_client_path_is_the_same_as_an_unset_one() {
 #[test]
 fn a_client_certificate_alone_does_not_enable_tls() {
     let vars = [
-        ("RECALL_DB_TLS_ENABLED", "0"),
-        ("RECALL_DB_TLS_CLIENT_CERT_FILE", SENTINEL_CLIENT_CERT),
-        ("RECALL_DB_TLS_CLIENT_KEY_FILE", SENTINEL_CLIENT_KEY),
+        ("PROVIDER_MEMORY_TLS_ENABLED", "0"),
+        ("PROVIDER_MEMORY_TLS_CLIENT_CERT_FILE", SENTINEL_CLIENT_CERT),
+        ("PROVIDER_MEMORY_TLS_CLIENT_KEY_FILE", SENTINEL_CLIENT_KEY),
     ];
     assert_eq!(
-        UpstreamTls::from_lookup(RECALL_DB, lookup(&vars)).unwrap(),
+        UpstreamTls::from_lookup(PREFIX, lookup(&vars)).unwrap(),
         None
     );
 }
@@ -386,11 +386,11 @@ fn a_client_certificate_alone_does_not_enable_tls() {
 #[test]
 fn the_client_identity_reaches_tlsoptions_when_the_env_sets_it() {
     let base = [
-        ("RECALL_DB_TLS_ENABLED", "1"),
-        ("RECALL_DB_TLS_CA_FILE", SENTINEL_CA),
+        ("PROVIDER_MEMORY_TLS_ENABLED", "1"),
+        ("PROVIDER_MEMORY_TLS_CA_FILE", SENTINEL_CA),
     ];
 
-    let without = UpstreamTls::from_lookup(RECALL_DB, lookup(&base))
+    let without = UpstreamTls::from_lookup(PREFIX, lookup(&base))
         .unwrap()
         .expect("a flag and a bundle enable TLS");
     assert!(
@@ -401,10 +401,10 @@ fn the_client_identity_reaches_tlsoptions_when_the_env_sets_it() {
     let with_client = [
         base[0],
         base[1],
-        ("RECALL_DB_TLS_CLIENT_CERT_FILE", SENTINEL_CLIENT_CERT),
-        ("RECALL_DB_TLS_CLIENT_KEY_FILE", SENTINEL_CLIENT_KEY),
+        ("PROVIDER_MEMORY_TLS_CLIENT_CERT_FILE", SENTINEL_CLIENT_CERT),
+        ("PROVIDER_MEMORY_TLS_CLIENT_KEY_FILE", SENTINEL_CLIENT_KEY),
     ];
-    let with = UpstreamTls::from_lookup(RECALL_DB, lookup(&with_client))
+    let with = UpstreamTls::from_lookup(PREFIX, lookup(&with_client))
         .unwrap()
         .expect("a flag and a bundle enable TLS");
     assert!(
@@ -440,11 +440,11 @@ fn the_client_identity_reaches_tlsoptions_when_the_env_sets_it() {
 /// scrape. It differs from `yadgar_rotation_watched_files_unreadable` for
 /// that reason, not by oversight.
 #[test]
-fn an_absent_recall_db_is_published_as_a_gauge() {
+fn an_absent_upstream_is_published_as_a_gauge() {
     let (emitted, _channel) = dial_under_a_recorder(UNRESOLVABLE);
     assert!(
         gauge_for(&emitted, UNRESOLVABLE, 1.0),
-        "a recall-db that never resolved must be published as a gauge an \
+        "an upstream that never resolved must be published as a gauge an \
          alert can read: {emitted:?}"
     );
 }
@@ -459,11 +459,11 @@ fn an_absent_recall_db_is_published_as_a_gauge() {
 /// and it is a property of the pin rather than of this repository — so it is
 /// asserted here, where the pin is.
 #[test]
-fn a_recall_db_that_resolves_publishes_the_same_gauge_at_zero() {
+fn an_upstream_that_resolves_publishes_the_same_gauge_at_zero() {
     let (emitted, _channel) = dial_under_a_recorder(RESOLVABLE);
     assert!(
         gauge_for(&emitted, RESOLVABLE, 0.0),
-        "a resolvable recall-db must still publish the series, at zero: \
+        "a resolvable upstream must still publish the series, at zero: \
          {emitted:?}"
     );
 }
@@ -528,89 +528,4 @@ fn gauge_for(emitted: &[Emitted], upstream: &str, want: f64) -> bool {
                 .any(|l| l.key() == "upstream" && l.value() == upstream)
             && matches!(value, metrics_util::debugging::DebugValue::Gauge(g) if g.0 == want)
     })
-}
-
-// ---------------------------------------------------------------------------
-// REQUEST TIMEOUT (ADR-0925 Q-C1, ledger 1490)
-// ---------------------------------------------------------------------------
-
-/// Every refusal names BOTH the variable and the chart key, so an operator who
-/// sees only the boot log can find the value to change.
-fn assert_names_var_and_chart_key(error: &RequestTimeoutError) {
-    let message = error.to_string();
-    assert!(
-        message.contains("RECALL_DB_REQUEST_TIMEOUT_SECONDS"),
-        "the refusal must name the variable; got: {message}"
-    );
-    assert!(
-        message.contains("recallDb.requestTimeoutSeconds"),
-        "the refusal must name the chart key; got: {message}"
-    );
-}
-
-#[test]
-fn an_unset_request_timeout_refuses_and_names_the_variable() {
-    let error = request_timeout_from_lookup(lookup(&[])).unwrap_err();
-    assert!(
-        matches!(error, RequestTimeoutError::Unset { .. }),
-        "{error:?}"
-    );
-    assert_names_var_and_chart_key(&error);
-}
-
-#[test]
-fn a_zero_request_timeout_refuses_and_names_the_variable() {
-    let error = request_timeout_from_lookup(lookup(&[("RECALL_DB_REQUEST_TIMEOUT_SECONDS", "0")]))
-        .unwrap_err();
-    assert!(
-        matches!(error, RequestTimeoutError::OutOfRange { .. }),
-        "{error:?}"
-    );
-    assert_names_var_and_chart_key(&error);
-}
-
-#[test]
-fn a_request_timeout_one_second_under_the_floor_refuses() {
-    let error = request_timeout_from_lookup(lookup(&[("RECALL_DB_REQUEST_TIMEOUT_SECONDS", "13")]))
-        .unwrap_err();
-    assert!(
-        matches!(error, RequestTimeoutError::OutOfRange { .. }),
-        "{error:?}"
-    );
-    assert_names_var_and_chart_key(&error);
-}
-
-#[test]
-fn a_request_timeout_one_second_over_the_ceiling_refuses() {
-    let error = request_timeout_from_lookup(lookup(&[("RECALL_DB_REQUEST_TIMEOUT_SECONDS", "60")]))
-        .unwrap_err();
-    assert!(
-        matches!(error, RequestTimeoutError::OutOfRange { .. }),
-        "{error:?}"
-    );
-    assert_names_var_and_chart_key(&error);
-}
-
-#[test]
-fn a_request_timeout_that_is_not_whole_seconds_refuses() {
-    let error =
-        request_timeout_from_lookup(lookup(&[("RECALL_DB_REQUEST_TIMEOUT_SECONDS", "30s")]))
-            .unwrap_err();
-    assert!(
-        matches!(error, RequestTimeoutError::NotSeconds { .. }),
-        "{error:?}"
-    );
-    assert_names_var_and_chart_key(&error);
-}
-
-/// The edges are pinned by LITERAL (ADR-0599): 14 and 59 are accepted, and the
-/// value read is the value returned, not a default.
-#[test]
-fn the_inclusive_bounds_and_the_chart_default_are_accepted_as_stated() {
-    for seconds in ["14", "30", "59"] {
-        let got =
-            request_timeout_from_lookup(lookup(&[("RECALL_DB_REQUEST_TIMEOUT_SECONDS", seconds)]))
-                .unwrap_or_else(|e| panic!("{seconds} must be accepted: {e}"));
-        assert_eq!(got, Duration::from_secs(seconds.parse().unwrap()));
-    }
 }

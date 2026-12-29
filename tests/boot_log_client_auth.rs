@@ -149,7 +149,7 @@ fn a_verifying_listener_reports_its_own_mode() {
     // `cleartext_env` states `LISTEN_TLS_ENABLED=0` and `..CLIENT_AUTH=off`;
     // both are overridden below. `Booted::start` takes the last value for a
     // repeated key (`Command::envs` does), so appending the verifying values
-    // after the cleartext ones is enough — every untouched key (`RECALL_DB_*`,
+    // after the cleartext ones is enough — every untouched key (`PROVIDER_*`, `RANK_*`,
     // `METRICS_LISTEN`) is kept exactly as the fixture states it.
     let mut vars: Vec<(&str, &str)> = cleartext_env();
     vars.extend([

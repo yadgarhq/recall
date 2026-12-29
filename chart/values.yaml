@@ -22,160 +22,128 @@ resources:
 # The HEADLESS Service of the -db twin (D23). Resolving this name yields every
 # ready pod address rather than one virtual IP, which is what makes client-side
 # balancing possible at all.
-recallDb:
-  host: recall-db
-  port: 50051
+# THE PROVIDER REGISTRY (ADR-1660). recall reads its provider list from these
+# values, never from a runtime registration: adding or removing a provider is a
+# values PR plus a rollout (and a NetworkPolicy change, below).
+#
+# `providerOrder` IS THE REGISTRATION ORDER, rendered as `RECALL_PROVIDERS`. It
+# is a list because a Helm `range` over the `providers` map visits keys in
+# sorted order, which would make the order alphabetical. Each name matches
+# `^[a-z][a-z0-9-]{0,31}$`. `templates/render-checks.yaml` refuses a name here
+# with no `providers.<name>` block, and a block whose name is not here.
+providerOrder: [memory]
 
-  # HOW LONG ONE REQUEST TO recall-db MAY WAIT for a peer that is connected and
-  # never replies, in whole seconds (ADR-0705, ADR-0925 Q-C1). The binary has NO
-  # compiled-in default (ADR-0569); this explicit default is the only place 14
-  # lives, and `chart/values.schema.json` makes the key `required`.
-  #
-  # BOUNDED 14..=59 by `yadgar_dial`: below 14 the bound fires before HTTP/2
-  # keepalive can notice a vanished peer, and from 60 up the answer arrives
-  # after the ingress has given up. `tests/chart_request_timeout.rs` holds the
-  # schema's `minimum` and `maximum` to the pinned dial's own.
-  #
-  # THE TIMEOUT CHAIN SHRINKS INWARD (ADR-1006): each hop's timeout sits
-  # strictly below its caller's, so the innermost component reports the real
-  # fault. 14 is below the gateway's 16 for its hop to recall, and above recall-db's
-  # pool acquire timeout (12s under ADR-1006): a request waiting on a pool slot
-  # must be allowed to wait as long as the pool does. 14 is also dial's floor,
-  # so this default cannot go lower. Neither neighbour's value is visible from
-  # this chart; the cross-chart check belongs to the parent chart
-  # (`yadgarhq/yadgar`), ledger 1524.
-  requestTimeoutSeconds: 14
+# The most candidates recall asks each provider for (`RECALL_PROVIDER_LIMIT`),
+# 1-50. The provider count times this may not pass 200, `rank`'s document cap:
+# the binary refuses the boot, and `render-checks.yaml` the render. 50 is R0's
+# value (plans/the-recall-module.md, "Request bounds").
+providerLimit: 50
 
-  # The TRANSPORT to that twin. Every server in the estate serves TLS (ledger
-  # 1294), and `enabled` below ships no default (ADR-0845): each deployment
-  # states whether this hop uses it. With `true`, a bearer token and
-  # every recall body are encrypted and the twin's certificate is verified.
-  # With `false`, they cross the pod network in the open.
-  #
-  # PATHS AND A FLAG, NEVER AN ISSUER-SPECIFIC RESOURCE (D80). The chart names a
-  # Secret and a key inside it, and the binary is handed a file path. In the
-  # reference deployment cert-manager writes that Secret; on EKS a Secret
-  # assembled by hand produces something neither the chart nor the binary can
-  # tell apart. Nothing here requires a CRD, an issuer or a mesh.
+# One block per provider, keyed by its name, rendered as `PROVIDER_<N>_*` (the
+# name upper-cased, `-` mapped to `_`).
+providers:
+  memory:
+    # The HEADLESS Service name (D23) and the port memory serves on.
+    host: memory
+    port: 50052
+    # HOW LONG ONE Search TO THIS PROVIDER MAY WAIT, in whole seconds (ADR-0925,
+    # ADR-1006). No compiled-in default (ADR-0569); the schema makes the key
+    # `required`, bounded 14..=59 by `yadgar_dial`. 15 is strictly below the
+    # gateway's 16 for its hop to recall, and above memory's 14 to memory-db
+    # (plan F13): the timeout chain shrinks inward.
+    requestTimeoutSeconds: 15
+    # The TRANSPORT to this upstream (ADR-0845). `enabled` ships no default:
+    # each deployment states whether this hop uses TLS, and the schema makes it
+    # `required`. `chart/ci/values.yaml` sets it `true` for offline renders.
+    # PATHS AND A FLAG, NEVER AN ISSUER-SPECIFIC RESOURCE (D80): the chart names
+    # a Secret and a key in it, and the binary is handed a file path.
+    tls:
+      # The Secret holding the authority that signed the upstream's certificate.
+      caSecret: memory-tls
+      # The key inside that Secret which holds the bundle, mounted as `ca.pem`.
+      caSecretKey: ca.crt
+      # The name the certificate is verified against, when it is NOT `host`.
+      # Empty verifies against `host`, which is what lets one certificate issued
+      # for the Service work across every pod the balancer dials.
+      domain: ""
+      # WHO recall SAYS IT IS ON THIS HOP — mutual TLS (ADR-0516). Empty presents
+      # no identity; naming a Secret is a separate, revertible lever. The mount
+      # is a directory and both files join the rotation watch set (ADR-0523).
+      clientCertSecret: ""
+      # The keys inside that Secret, mounted as `client.crt` and `client.key`.
+      clientCertSecretKey: tls.crt
+      clientKeySecretKey: tls.key
+
+# `rank`, the cross-encoder recall reranks the union through (plan § Rank).
+rank:
+  host: rank
+  port: 50052
+  # The ceiling on one Rerank call, 14..=59, default 15: strictly below the
+  # gateway's 16 (plan "Request bounds").
+  requestTimeoutSeconds: 15
+  # The time recall keeps back from the fan-out for rank, in milliseconds
+  # (`RECALL_RANK_RESERVE_MILLISECONDS`, ADR-1663), 0-10000. 6570 is rank's p99
+  # for one query and 50 passages of 1,024 bytes at 4 threads, measured in R0
+  # (measurements/recall-r0-inference-2026-12-28.md, 6,563 ms) and rounded up
+  # to 10 ms.
+  reserveMilliseconds: 6570
+  # The TRANSPORT to this upstream (ADR-0845). `enabled` ships no default:
+  # each deployment states whether this hop uses TLS, and the schema makes it
+  # `required`. `chart/ci/values.yaml` sets it `true` for offline renders.
+  # PATHS AND A FLAG, NEVER AN ISSUER-SPECIFIC RESOURCE (D80): the chart names
+  # a Secret and a key in it, and the binary is handed a file path.
   tls:
-    # NO DEFAULT HERE ANY MORE (ADR-0845, C-SVb). `enabled` used to ship
-    # `false`, and the binary's own compiled-in default agreed with it;
-    # ADR-0845 deleted that default from the binary, so a chart default would
-    # be the one compiled-in default this knob has left — invisible at the
-    # point of use and wrong the day somebody relies on it.
-    # `chart/values.schema.json` marks the key `required`, so an adopter who
-    # omits it meets a render-time refusal naming `recallDb.tls.enabled` rather
-    # than a hop that silently dials cleartext. `chart/ci/values.yaml` sets it
-    # `true` so every shared gate that lints or renders this chart offline
-    # still has a value to coalesce.
-    #
-    # THE CUT-OVER ITSELF IS STILL A SEPARATE, REVERTIBLE CHOICE. kind serves
-    # TLS on every switch in the estate (ledger 1294), so this is no longer
-    # gated on the servers' own readiness — but turning it on alone still
-    # breaks the hop for every caller still dialling in cleartext, so it
-    # moves with the callers' own flags, once certificates exist.
-    #
-    # THERE IS NO SILENT MIDDLE STATE. `true` with no usable bundle fails at
-    # boot naming the file; it never falls back to cleartext, and it never falls
-    # back to the platform trust store. `false` with a bundle still configured
-    # is the reverted state, and recall logs a warning saying the hop is in
-    # cleartext so nobody has to infer it.
-    #
-    # The Secret holding the authority that signed recall-db's certificate.
-    #
-    # A SECRET, THOUGH A CA IS PUBLIC — because that is where an issuer actually
-    # writes it. Reading it here claims no confidentiality the certificate does
-    # not have.
-    #
-    # NOT A PEM PASTED INTO THIS FILE. The authority rotates, and a copy in git
-    # is correct only until the rotation nobody remembered to follow.
-    caSecret: recall-db-tls
+    # The Secret holding the authority that signed the upstream's certificate.
+    caSecret: rank-tls
     # The key inside that Secret which holds the bundle, mounted as `ca.pem`.
-    # Named rather than assumed: `ca.crt` is what cert-manager calls it, and a
-    # Secret assembled by hand for a deployment cert-manager does not run in is
-    # free to call it something else.
     caSecretKey: ca.crt
-    # The name recall-db's certificate is verified against, when it is NOT
-    # `recallDb.host`.
-    #
-    # EMPTY IS THE RIGHT ANSWER ALMOST ALWAYS. Client-side balancing dials pod
-    # ADDRESSES, and a certificate names a HOST — so leaving this empty verifies
-    # against the Service name above, which is what lets one certificate issued
-    # for the Service work across every pod behind it. Set it only for a
-    # certificate issued for something else, such as a per-namespace FQDN.
+    # The name the certificate is verified against, when it is NOT `host`.
+    # Empty verifies against `host`, which is what lets one certificate issued
+    # for the Service work across every pod the balancer dials.
     domain: ""
-
-    # WHO THIS SERVICE SAYS IT IS WHEN IT DIALS recall-db — mutual TLS (ADR-0516).
-    #
-    # A THIRD DIRECTION, and it is not either of the two elsewhere in this file.
-    # `tls` below is what recall SERVES; `caSecret` above is how recall VERIFIES
-    # recall-db. This is what recall PRESENTS to recall-db, so recall-db can authenticate
-    # the caller rather than accepting anything that reaches the port.
-    #
-    # WHY A CERTIFICATE RATHER THAN A NetworkPolicy: ADR-0516. A NetworkPolicy is
-    # enforced by the CNI, so the same manifest protects an EKS deployment and
-    # protects nothing on kind — a control that keeps working while it stops
-    # protecting, which is D80's second and worse failure. A certificate check is
-    # enforced by the services themselves and holds identically everywhere. The
-    # NetworkPolicy still ships, as a second layer rather than as the choice.
-    #
-    # THAT PREMISE IS WITHDRAWN — ADR-0688 (2026-09-14). `kindest/kindnetd:
-    # v20260528-9350166c` runs the kube-network-policies controller and was
-    # measured enforcing ingress live in the `yadgar` namespace on 2026-09-12.
-    # A NetworkPolicy protects this hop on kind too. ADR-0594, as amended by
-    # ADR-0686, ranks mutual TLS and an ingress NetworkPolicy as EQUAL
-    # controls — but only where both sides hold a leaf this deployment issued
-    # AND verifies. The server side is lifted into `yadgar-lifecycle`'s
-    # `ServerTls` (B-U4, ADR-0846), whose `client_ca_root` verifies a caller's
-    # certificate. `recall-db` checks this one once its own B-U5 adoption lands
-    # AND its `tls.clientAuth` is `required` (`off` checks nothing;
-    # `optional` accepts a caller presenting none). Until then the
-    # NetworkPolicy is the only ENFORCED control on this hop; the
-    # certificate stays load-bearing for availability, per the rest of this
-    # note, from then on.
-    #
-    # EMPTY, AND THAT IS ITS OWN LEVER. Turning `enabled` on above encrypts the
-    # hop and presents NO identity, exactly as before. Naming a Secret here is a
-    # separate change that can be reverted on its own, which is the discipline
-    # this cut-over is being done under.
-    #
-    # A DIFFERENT CERTIFICATE FROM `tls.certSecret` BELOW, and the difference is
-    # not cosmetic. A serving leaf is issued for `server auth` and this one for
-    # `client auth`; a peer that trusts the issuer perfectly well still refuses a
-    # leaf naming the wrong purpose. One authority issues both.
-    #
-    # IT ROTATES, AND IT IS WATCHED. The mount is a DIRECTORY, never subPath, and
-    # both files join the rotation watch set this binary assembles at boot (ADR-0523).
-    # That matters MORE here than for the serving certificate: ADR-0516 records
-    # that an expired client leaf STOPS this hop rather than degrading it, so a
-    # process that read the file once and never again works perfectly until the
-    # expiry date and then fails hard.
-    #
-    # THE NAME IN THE CERTIFICATE IS `recall-caller`, WHICH IS NOT A SERVICE NAME
-    # and is not meant to resolve. Nothing checks it today: recall-db's
-    # `client_ca_root` authenticates the DEPLOYMENT that issued the leaf, not
-    # which service presented it. Distinguishing callers is a later change.
+    # WHO recall SAYS IT IS ON THIS HOP — mutual TLS (ADR-0516). Empty presents
+    # no identity; naming a Secret is a separate, revertible lever. The mount
+    # is a directory and both files join the rotation watch set (ADR-0523).
     clientCertSecret: ""
-    # The key inside that Secret holding the certificate, mounted as
-    # `client.crt`. Named rather than assumed, for the reason `caSecretKey` gives.
+    # The keys inside that Secret, mounted as `client.crt` and `client.key`.
     clientCertSecretKey: tls.crt
-    # The key inside that Secret holding the private key, mounted as
-    # `client.key`. Named for the same reason.
-    #
-    # A PRIVATE KEY DOES ENTER THIS POD HERE, unlike the CA mount above, and that
-    # is correct: it is this pod's own key, and a certificate cannot be presented
-    # without it. Both keys are selected by name, so nothing else in the Secret
-    # travels with them.
     clientKeySecretKey: tls.key
 
-# The TRANSPORT THIS SERVICE SERVES, which is the other half of `recallDb.tls`
-# above: that one encrypts the hop this pod DIALS, this one encrypts the hop the
-# gateway dials to reach this pod. Both halves have to exist before either is
-# worth turning on, which is why they ship in consecutive changes and default
-# off in both.
+# `tag`, which recall calls once per request to resolve `require_tags` (step
+# 2a) and to name the hits' tags (step 6a; ADR-1799).
+tag:
+  host: tag
+  port: 50052
+  # The ceiling on one tag call, 14..=59, default 15, as for the hops above.
+  requestTimeoutSeconds: 15
+  # The TRANSPORT to this upstream (ADR-0845). `enabled` ships no default:
+  # each deployment states whether this hop uses TLS, and the schema makes it
+  # `required`. `chart/ci/values.yaml` sets it `true` for offline renders.
+  # PATHS AND A FLAG, NEVER AN ISSUER-SPECIFIC RESOURCE (D80): the chart names
+  # a Secret and a key in it, and the binary is handed a file path.
+  tls:
+    # The Secret holding the authority that signed the upstream's certificate.
+    caSecret: tag-tls
+    # The key inside that Secret which holds the bundle, mounted as `ca.pem`.
+    caSecretKey: ca.crt
+    # The name the certificate is verified against, when it is NOT `host`.
+    # Empty verifies against `host`, which is what lets one certificate issued
+    # for the Service work across every pod the balancer dials.
+    domain: ""
+    # WHO recall SAYS IT IS ON THIS HOP — mutual TLS (ADR-0516). Empty presents
+    # no identity; naming a Secret is a separate, revertible lever. The mount
+    # is a directory and both files join the rotation watch set (ADR-0523).
+    clientCertSecret: ""
+    # The keys inside that Secret, mounted as `client.crt` and `client.key`.
+    clientCertSecretKey: tls.crt
+    clientKeySecretKey: tls.key
+
+# The TRANSPORT THIS SERVICE SERVES, which is the other half of each upstream's
+# `tls` above: those encrypt the hops this pod DIALS, this one encrypts the hop
+# the gateway dials to reach this pod.
 #
 # PATHS AND A FLAG, NEVER AN ISSUER-SPECIFIC RESOURCE (D80) — the same shape
-# `recallDb.tls` uses, for the same reason. The chart names a Secret and the keys
+# the upstreams' `tls` uses, for the same reason. The chart names a Secret and the keys
 # inside it, and the binary is handed two file paths. In the reference
 # deployment cert-manager writes that Secret; on EKS a Secret assembled by hand
 # produces something neither the chart nor the binary can tell apart. Nothing
@@ -208,8 +176,8 @@ tls:
   #
   # A `kubernetes.io/tls` Secret is what an issuer writes, and it carries
   # `tls.crt`, `tls.key` and usually `ca.crt` together. A CALLER mounts only the
-  # `ca.crt` out of its upstream's Secret — `recallDb.tls.caSecret` above names
-  # recall-db's — while this pod mounts the certificate and the key out of its
+  # `ca.crt` out of its upstream's Secret — `rank.tls.caSecret` above names
+  # rank's — while this pod mounts the certificate and the key out of its
   # own. One object per service, read differently by each side.
   #
   # AN EMPTY VALUE IS A LEGITIMATE DEPLOYMENT RATHER THAN A MISSING ONE. It is
@@ -246,7 +214,7 @@ tls:
 # express, so `templates/render-checks.yaml` refuses it by name.
 #
 # A NEW BLOCK, because this chart had no `server:` block before; the leaves are
-# camelCase with a unit suffix, as `recallDb.requestTimeoutSeconds` is.
+# camelCase with a unit suffix, as `rank.requestTimeoutSeconds` is.
 #
 # `maxConnectionAgeSeconds` (ADR-1006, 30 min) is read by `yadgar-lifecycle`
 # from v0.4.0 on; older releases ignore the variable it renders (yaadgaar #417).
@@ -276,8 +244,8 @@ server:
 # it (ADR-0523).
 #
 # So recall hashes the TLS files it read at boot — the serving certificate, its key,
-# the CA bundle recall-db is verified against, and the client certificate and key
-# recall presents to recall-db — and when one of them changes it logs which, and the
+# the CA bundle each upstream is verified against, and the client certificate and
+# key recall presents to it — and when one of them changes it logs which, and the
 # old and new fingerprint, waits out this pod's splay, drains, and exits 0.
 # Kubelet restarts the container and the new process reads the fresh files.
 #

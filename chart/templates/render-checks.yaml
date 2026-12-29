@@ -110,14 +110,14 @@ block.
 {{- end }}
 
 {{/*
-THE SHAPE OF `tls.enabled` AND `recallDb.tls.enabled`, REFUSED BEFORE
+THE SHAPE OF `tls.enabled`, REFUSED BEFORE
 `templates/deployment.yaml` CAN RENDER THEM (ADR-0845, C-SVb).
 
-`templates/deployment.yaml` now renders `LISTEN_TLS_ENABLED` and
-`RECALL_DB_TLS_ENABLED` UNCONDITIONALLY — ADR-0845 deleted the binary's
-compiled-in default for both, so the chart can no longer skip either
+`templates/deployment.yaml` now renders `LISTEN_TLS_ENABLED` (and each
+upstream's `<PREFIX>_TLS_ENABLED`, guarded below) UNCONDITIONALLY — ADR-0845
+deleted the binary's compiled-in default, so the chart can no longer skip the
 variable when TLS is "off"; it must always say which one it means, as
-`ternary "1" "0" .Values.tls.enabled` (and the same for `recallDb.tls.enabled`).
+`ternary "1" "0" .Values.tls.enabled`.
 A BARE `.Values.tls.enabled` read is FAIL-OPEN on a string exactly as
 `autoscaling.enabled` above: `tls.enabled: "false"` reads as off to any
 human, and under Go template truthiness a non-empty string is truthy, so
@@ -126,11 +126,10 @@ believes turned TLS off. This is the same two-part guard every other toggle
 here carries: `hasKey` before `kindIs`, because `kindOf` answers `invalid`
 for a deleted key and for an absent one alike and cannot tell them apart.
 
-`tls` AND `recallDb.tls` ARE GUARDED FIRST, the same `hasKey` then `kindIs "map"`
-idiom as `autoscaling`: `certSecret`, `certSecretKey`, `keySecretKey` and the
-`clientAuth`, `clientCaSecret` and `clientCaSecretKey` (B-U5) all live
-under `tls`; `caSecret`, `caSecretKey`, `domain`, `clientCertSecret`,
-`clientCertSecretKey` and `clientKeySecretKey` all live under `recallDb.tls`.
+`tls` IS GUARDED FIRST, the same `hasKey` then `kindIs "map"` idiom as
+`autoscaling`: `certSecret`, `certSecretKey`, `keySecretKey` and the
+`clientAuth`, `clientCaSecret` and `clientCaSecretKey` (B-U5) all live under
+it.
 
 `templates/deployment.yaml` CARRIES ITS OWN `kindIs "map"` GUARD on the same
 reads, the same defence `templates/scaledobject.yaml` carries for
@@ -174,54 +173,79 @@ shape is proved sound.
       "or serves the wrong transport. Write the bare word `true` or `false`."))
       (kindOf .Values.tls.enabled) (toJson .Values.tls.enabled)) }}
 {{- end }}
-{{- if not (hasKey .Values "recallDb") }}
-{{- fail (join "" (list
-      "recall: `recallDb` is absent from the values, so `recallDb.tls.enabled` cannot "
-      "be read. Helm deletes a null-valued key that a chart in the tree "
-      "declares, and restores no default, so a values file writing `recallDb:` "
-      "with no value leaves this chart with nothing under it. Write the keys "
-      "you mean: `recallDb.tls.enabled` has no default (ADR-0845) and must be "
-      "`true` or `false`.")) }}
+{{/*
+THE PROVIDER REGISTRY (ADR-1660, recall R2). `providerOrder` is the
+registration order and `providers` holds one block per name. The two must name
+the same set: a name in `providerOrder` with no block would render
+`PROVIDER_<N>_*` from nothing, and a block whose name is not in `providerOrder`
+would sit in the values unread, looking registered. Both are refused here,
+naming the provider. The schema owns the list's shape (an array of unique
+names matching `^[a-z][a-z0-9-]{0,31}$`).
+
+Then each upstream — every provider, `rank` and `tag` — gets the same guard
+`tls.enabled` gets above: the block and its `tls` are maps, and `tls.enabled`
+is present and a bool (ADR-0845). `templates/deployment.yaml` renders
+`<PREFIX>_TLS_ENABLED` from it unconditionally.
+
+Last, the provider count times `providerLimit` may not pass 200, `rank`'s
+document cap: the binary refuses that boot, and the render refuses it first.
+*/}}
+{{- if not (kindIs "slice" .Values.providerOrder) }}
+{{- fail (printf "recall: `providerOrder` must be a list of provider names and is %s (%s). It renders `RECALL_PROVIDERS`, the registration order (ADR-1660)." (kindOf .Values.providerOrder) (toJson .Values.providerOrder)) }}
 {{- end }}
-{{- if not (kindIs "map" .Values.recallDb) }}
-{{- fail (printf (join "" (list
-      "recall: `recallDb` must be a map and is %s (%s). `host`, `port` and `tls` "
-      "all live under it, so a string, number or list here cannot be read. "
-      "Write the block this chart's `values.yaml` declares."))
-      (kindOf .Values.recallDb) (toJson .Values.recallDb)) }}
+{{- if not .Values.providerOrder }}
+{{- fail "recall: `providerOrder` is empty. recall needs at least one provider to answer anything; name the providers in registration order (ADR-1660)." }}
 {{- end }}
-{{- if not (hasKey .Values.recallDb "tls") }}
-{{- fail (join "" (list
-      "recall: `recallDb.tls` is absent from the values, so `recallDb.tls.enabled` "
-      "cannot be read. Helm deletes a null-valued key that a chart in the tree "
-      "declares, and restores no default, so a values file writing `recallDb: "
-      "{tls:}` with no value leaves this chart with nothing under it. Write "
-      "the keys you mean: `recallDb.tls.enabled` has no default (ADR-0845) and "
-      "must be `true` or `false`.")) }}
+{{- if not (kindIs "map" .Values.providers) }}
+{{- fail (printf "recall: `providers` must be a map of provider blocks and is %s (%s)." (kindOf .Values.providers) (toJson .Values.providers)) }}
 {{- end }}
-{{- if not (kindIs "map" .Values.recallDb.tls) }}
-{{- fail (printf (join "" (list
-      "recall: `recallDb.tls` must be a map and is %s (%s). `enabled`, `caSecret`, "
-      "`caSecretKey` and `domain` all live under it, so a string, number or "
-      "list here cannot be read. Write the block this chart's `values.yaml` "
-      "declares."))
-      (kindOf .Values.recallDb.tls) (toJson .Values.recallDb.tls)) }}
+{{- range $name := .Values.providerOrder }}
+{{- if not (hasKey $.Values.providers $name) }}
+{{- fail (printf "recall: `providerOrder` names `%s` but `providers` has no `%s` block. Add `providers.%s` with its host, port, requestTimeoutSeconds and tls, or take `%s` out of `providerOrder`." $name $name $name $name) }}
 {{- end }}
-{{- if not (hasKey .Values.recallDb.tls "enabled") }}
-{{- fail (join "" (list
-      "recall: `recallDb.tls.enabled` is absent. ADR-0845 gives this knob no "
-      "compiled-in default: an absent or nulled value is a choice this chart "
-      "cannot make for an adopter. Write `recallDb.tls.enabled: true` to dial "
-      "recall-db over TLS, or `false` to leave it in cleartext.")) }}
 {{- end }}
-{{- if not (kindIs "bool" .Values.recallDb.tls.enabled) }}
-{{- fail (printf (join "" (list
-      "recall: `recallDb.tls.enabled` must be true or false and is %s (%s). A "
-      "string, number, map or list here is not a toggle: the chart renders "
-      "RECALL_DB_TLS_ENABLED from it unconditionally, so a quoted or typed value "
-      "would be misread rather than refused until the pod either fails to boot "
-      "or dials the wrong transport. Write the bare word `true` or `false`."))
-      (kindOf .Values.recallDb.tls.enabled) (toJson .Values.recallDb.tls.enabled)) }}
+{{- range $name, $_ := .Values.providers }}
+{{- if not (has $name $.Values.providerOrder) }}
+{{- fail (printf "recall: `providers.%s` is not in `providerOrder`, so recall would never register it. Add `%s` to `providerOrder` where it belongs in the registration order, or delete the `providers.%s` block." $name $name $name) }}
+{{- end }}
+{{- end }}
+{{- $upstreams := list }}
+{{- range $name := .Values.providerOrder }}
+{{- $upstreams = append $upstreams (dict "key" (printf "providers.%s" $name) "block" (index $.Values.providers $name)) }}
+{{- end }}
+{{- $upstreams = append $upstreams (dict "key" "rank" "block" .Values.rank) }}
+{{- $upstreams = append $upstreams (dict "key" "tag" "block" .Values.tag) }}
+{{- range $u := $upstreams }}
+{{- if not (kindIs "map" $u.block) }}
+{{- fail (printf "recall: `%s` must be a map and is %s (%s). `host`, `port`, `requestTimeoutSeconds` and `tls` all live under it. Write the block this chart's `values.yaml` declares." $u.key (kindOf $u.block) (toJson $u.block)) }}
+{{- end }}
+{{- if not (kindIs "map" $u.block.tls) }}
+{{- fail (printf "recall: `%s.tls` must be a map and is %s (%s). `enabled` has no default (ADR-0845) and must be `true` or `false`." $u.key (kindOf $u.block.tls) (toJson $u.block.tls)) }}
+{{- end }}
+{{- if not (hasKey $u.block.tls "enabled") }}
+{{- fail (printf "recall: `%s.tls.enabled` is absent. ADR-0845 gives this knob no compiled-in default: write `true` to dial this upstream over TLS, or `false` to leave it in cleartext." $u.key) }}
+{{- end }}
+{{- if not (kindIs "bool" $u.block.tls.enabled) }}
+{{- fail (printf "recall: `%s.tls.enabled` must be true or false and is %s (%s). The chart renders the upstream's `_TLS_ENABLED` from it unconditionally, so a quoted or typed value would be misread rather than refused. Write the bare word `true` or `false`." $u.key (kindOf $u.block.tls.enabled) (toJson $u.block.tls.enabled)) }}
+{{- end }}
+{{- if $u.block.tls.enabled }}
+{{- range $field := list "caSecret" "caSecretKey" }}
+{{- if not (index $u.block.tls $field) }}
+{{- fail (printf "recall: `%s.tls.%s` is empty while `%s.tls.enabled` is true. It names the Secret (or the key in it) holding the CA bundle this upstream is verified against; see the chart's values.yaml." $u.key $field $u.key) }}
+{{- end }}
+{{- end }}
+{{- if $u.block.tls.clientCertSecret }}
+{{- range $field := list "clientCertSecretKey" "clientKeySecretKey" }}
+{{- if not (index $u.block.tls $field) }}
+{{- fail (printf "recall: `%s.tls.%s` is empty while `%s.tls.clientCertSecret` names a Secret. It names the key holding the client certificate or its private key; see the chart's values.yaml." $u.key $field $u.key) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $providerCount := len .Values.providerOrder }}
+{{- if gt (mul $providerCount (int64 .Values.providerLimit)) 200 }}
+{{- fail (printf "recall: `providerOrder` names %d providers and `providerLimit` is %v, so one call could send %d documents to rank, which takes at most 200. Lower `providerLimit` or register fewer providers." $providerCount .Values.providerLimit (mul $providerCount (int64 .Values.providerLimit))) }}
 {{- end }}
 
 {{/*
@@ -398,8 +422,10 @@ then is it rendered. The other knobs are rendered unconditionally, so a missing 
 nil here and is refused too.
 `autoscaling.enabled` is a confirmed bool by the blocks above.
 */}}
-{{- $checks := list
-      (dict "key" "recallDb.port" "value" .Values.recallDb.port "min" 1 "max" 65535) }}
+{{- $checks := list }}
+{{- range $u := $upstreams }}
+{{- $checks = append $checks (dict "key" (printf "%s.port" $u.key) "value" $u.block.port "min" 1 "max" 65535) }}
+{{- end }}
 {{- if .Values.autoscaling.enabled }}
 {{- $checks = append $checks (dict "key" "autoscaling.minReplicas" "value" .Values.autoscaling.minReplicas "max" 2147483647) }}
 {{- $checks = append $checks (dict "key" "autoscaling.maxReplicas" "value" .Values.autoscaling.maxReplicas "max" 2147483647) }}

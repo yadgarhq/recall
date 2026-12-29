@@ -260,7 +260,7 @@ def red_api_versions(declared: Iterable[str], under_test: str) -> tuple[str, ...
 
 def render(chart: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
     # `-f <chart>/ci/values.yaml` FIRST, ALWAYS, WHEN THE FILE EXISTS (ADR-0845,
-    # C-SVb): `tls.enabled` and `recallDb.tls.enabled` carry no default any
+    # C-SVb): `tls.enabled` and each upstream's `tls.enabled` carry no default any
     # more, so every bare render in this file needs the baseline this
     # chart's own `ci/values.yaml` states — read relative to WHICHEVER
     # `chart` directory is passed in, because several callers here render a

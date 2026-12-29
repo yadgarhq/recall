@@ -37,7 +37,7 @@ use yadgar_recall::rotate::{
     self, Configuration, Presented, CERTIFICATE_NOT_AFTER, WATCHED_FILES_UNREADABLE,
 };
 use yadgar_recall::serve::{self, ServerTls};
-use yadgar_recall::upstream::{self, UpstreamTls};
+use yadgar_recall::upstream::UpstreamTls;
 
 /// The leaf's expiry, and the issuing authority's — DELIBERATELY DIFFERENT and
 /// deliberately a decade apart. cert-manager writes the leaf first and the chain
@@ -55,7 +55,7 @@ const CLIENT_NOT_AFTER: i64 = 1_844_640_000; // 2028-06-15T00:00:00Z
 /// contents.
 type Generation = Vec<(String, String)>;
 
-/// A serving certificate and its key, the CA bundle `recall-db` is verified
+/// A serving certificate and its key, the CA bundle an upstream is verified
 /// against, and the client identity this service presents on that hop — a whole
 /// mount's worth of files.
 ///
@@ -278,7 +278,7 @@ fn a_verifying_listener_watches_its_client_ca_and_off_does_not() {
     for mode in ["optional", "required"] {
         let listener = listener_with(&mount, mode, Some("ca.pem"));
         assert_eq!(
-            rotate::watch_set(Some(&listener), None, &config).watched(),
+            rotate::watch_set(Some(&listener), &[], &config).watched(),
             vec![
                 mount.path("tls.pem").as_path(),
                 mount.path("tls-key.pem").as_path(),
@@ -291,7 +291,7 @@ fn a_verifying_listener_watches_its_client_ca_and_off_does_not() {
 
     let off = listener_with(&mount, "off", Some("ca.pem"));
     assert_eq!(
-        rotate::watch_set(Some(&off), None, &config).watched(),
+        rotate::watch_set(Some(&off), &[], &config).watched(),
         vec![
             mount.path("tls.pem").as_path(),
             mount.path("tls-key.pem").as_path(),
@@ -301,24 +301,24 @@ fn a_verifying_listener_watches_its_client_ca_and_off_does_not() {
     );
 }
 
-/// How `recall-db` is verified, and who this service says it is on that hop.
+/// How the `memory` provider is verified, and who this service says it is on that hop.
 fn upstream_tls(mount: &Mount) -> UpstreamTls {
     let vars = [
-        ("RECALL_DB_TLS_ENABLED".to_string(), "1".to_string()),
+        ("PROVIDER_MEMORY_TLS_ENABLED".to_string(), "1".to_string()),
         (
-            "RECALL_DB_TLS_CA_FILE".to_string(),
+            "PROVIDER_MEMORY_TLS_CA_FILE".to_string(),
             mount.path("ca.pem").display().to_string(),
         ),
         (
-            "RECALL_DB_TLS_CLIENT_CERT_FILE".to_string(),
+            "PROVIDER_MEMORY_TLS_CLIENT_CERT_FILE".to_string(),
             mount.path("client.pem").display().to_string(),
         ),
         (
-            "RECALL_DB_TLS_CLIENT_KEY_FILE".to_string(),
+            "PROVIDER_MEMORY_TLS_CLIENT_KEY_FILE".to_string(),
             mount.path("client-key.pem").display().to_string(),
         ),
     ];
-    UpstreamTls::from_lookup(upstream::RECALL_DB, move |k| {
+    UpstreamTls::from_lookup("PROVIDER_MEMORY", move |k| {
         vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
     })
     .expect("a complete configuration")
@@ -342,7 +342,7 @@ fn the_watch_set_holds_every_file_this_deployment_configured() {
     assert_eq!(
         rotate::watch_set(
             Some(&listener_tls(&mount)),
-            Some(&upstream_tls(&mount)),
+            &[Some(&upstream_tls(&mount))],
             &config
         )
         .watched(),
@@ -355,7 +355,7 @@ fn the_watch_set_holds_every_file_this_deployment_configured() {
             config.path(),
         ],
         "a fully configured `recall` reads six files at boot: the listener's leaf and its \
-         key, the bundle `recall-db` is verified against, the client identity presented on \
+         key, the bundle `memory` is verified against, the client identity presented on \
          that hop (ADR-0516), and the mounted configuration document every service now \
          watches (step 2a)"
     );
@@ -373,7 +373,7 @@ fn each_certificate_is_reported_as_the_one_it_is() {
     let config = configuration("tlsRotation:\n  pollSeconds: 17\n  splayMaxSeconds: 941\n");
     let inputs = rotate::watch_set(
         Some(&listener_tls(&mount)),
-        Some(&upstream_tls(&mount)),
+        &[Some(&upstream_tls(&mount))],
         &config,
     );
 
@@ -400,14 +400,14 @@ fn each_configured_half_contributes_on_its_own() {
     let config = configuration("tlsRotation:\n  pollSeconds: 17\n  splayMaxSeconds: 941\n");
 
     assert_eq!(
-        rotate::watch_set(None, None, &config).watched(),
+        rotate::watch_set(None, &[], &config).watched(),
         vec![config.path()],
         "with neither TLS setting configured, the mounted configuration document is the \
          only thing watched — it is unconditional, unlike the TLS material either side of it"
     );
 
     assert_eq!(
-        rotate::watch_set(Some(&listener_tls(&mount)), None, &config).watched(),
+        rotate::watch_set(Some(&listener_tls(&mount)), &[], &config).watched(),
         vec![
             mount.path("tls.pem").as_path(),
             mount.path("tls-key.pem").as_path(),
@@ -420,26 +420,26 @@ fn each_configured_half_contributes_on_its_own() {
     // TLS ON, NO CLIENT IDENTITY — the state a cut-over passes through, and the
     // one shipped as the default. The CA bundle is watched; nothing else is.
     let vars = [
-        ("RECALL_DB_TLS_ENABLED".to_string(), "1".to_string()),
+        ("PROVIDER_MEMORY_TLS_ENABLED".to_string(), "1".to_string()),
         (
-            "RECALL_DB_TLS_CA_FILE".to_string(),
+            "PROVIDER_MEMORY_TLS_CA_FILE".to_string(),
             mount.path("ca.pem").display().to_string(),
         ),
     ];
-    let server_only = UpstreamTls::from_lookup(upstream::RECALL_DB, move |k| {
+    let server_only = UpstreamTls::from_lookup("PROVIDER_MEMORY", move |k| {
         vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
     })
     .expect("a complete configuration")
     .expect("the flag is set");
     assert_eq!(
-        rotate::watch_set(None, Some(&server_only), &config).watched(),
+        rotate::watch_set(None, &[Some(&server_only)], &config).watched(),
         vec![mount.path("ca.pem").as_path(), config.path()],
         "an encrypted hop with no identity watches the bundle, the mounted document, and \
          nothing else"
     );
 
     assert_eq!(
-        rotate::watch_set(None, Some(&upstream_tls(&mount)), &config).watched(),
+        rotate::watch_set(None, &[Some(&upstream_tls(&mount))], &config).watched(),
         vec![
             mount.path("ca.pem").as_path(),
             mount.path("client.pem").as_path(),
@@ -468,7 +468,7 @@ fn the_gauge_names_this_service_and_each_certificate_it_holds() {
     metrics::with_local_recorder(&recorder, || {
         rotate::watch_set(
             Some(&listener_tls(&mount)),
-            Some(&upstream_tls(&mount)),
+            &[Some(&upstream_tls(&mount))],
             &config,
         )
         .export_not_after()
@@ -538,7 +538,7 @@ fn the_gauge_names_this_service_and_each_certificate_it_holds() {
 ///
 /// **THE FILE REMOVED HERE IS THE CLIENT KEY.** It carries no expiry of its
 /// own, so the case above cannot speak for it at all — and it is half of the
-/// identity whose loss stops this service reaching `recall-db` (ADR-0516).
+/// identity whose loss stops this service reaching an upstream (ADR-0516).
 ///
 /// **NOTHING IS REGISTERED FOR IT AT THE SERVICE END, and this is the check that
 /// says so rather than an assumption.** `yadgar_telemetry::metrics::install_prometheus`
@@ -554,7 +554,7 @@ fn the_unreadable_gauge_carries_this_service_and_is_published_at_zero_too() {
     let config = configuration("tlsRotation:\n  pollSeconds: 17\n  splayMaxSeconds: 941\n");
     let inputs = rotate::watch_set(
         Some(&listener_tls(&mount)),
-        Some(&upstream_tls(&mount)),
+        &[Some(&upstream_tls(&mount))],
         &config,
     );
 
@@ -669,4 +669,100 @@ fn the_chart_mounts_the_shared_configmap_where_this_binary_looks_for_it() {
          at boot naming a path this chart never mounts",
         mounted.path().display()
     );
+}
+
+/// EVERY UPSTREAM'S BUNDLE JOINS THE WATCH SET (R2), through the registry the
+/// way `main.rs` builds it: `Registry::tls()` hands `watch_set` the providers'
+/// transports in registration order, then `rank`'s and `tag`'s. Three distinct
+/// files, so an implementation that dropped one, or watched one twice, fails
+/// the equality.
+///
+/// MUTATION: return only the providers from `Registry::tls`, and this is red.
+#[test]
+fn the_registry_hands_every_upstream_bundle_to_the_watch_set() {
+    let mut files = generation("recall");
+    let ca = files
+        .iter()
+        .find(|(name, _)| name == "ca.pem")
+        .map(|(_, pem)| pem.clone())
+        .expect("the generation mints a CA bundle");
+    files.push(("rank-ca.pem".to_string(), ca.clone()));
+    files.push(("tag-ca.pem".to_string(), ca));
+    let mount = Mount::new(&files);
+    let config = configuration("tlsRotation:\n  pollSeconds: 17\n  splayMaxSeconds: 941\n");
+
+    let mut vars: Vec<(String, String)> = vec![("RECALL_PROVIDERS".into(), "memory".into())];
+    for (prefix, bundle) in [
+        ("PROVIDER_MEMORY", "ca.pem"),
+        ("RANK", "rank-ca.pem"),
+        ("TAG", "tag-ca.pem"),
+    ] {
+        vars.push((format!("{prefix}_HOST"), "127.0.0.1".into()));
+        vars.push((format!("{prefix}_PORT"), "50052".into()));
+        vars.push((format!("{prefix}_REQUEST_TIMEOUT_SECONDS"), "15".into()));
+        vars.push((format!("{prefix}_TLS_ENABLED"), "1".into()));
+        vars.push((
+            format!("{prefix}_TLS_CA_FILE"),
+            mount.path(bundle).display().to_string(),
+        ));
+    }
+    vars.push(("RECALL_PROVIDER_LIMIT".into(), "50".into()));
+    vars.push(("RECALL_RANK_RESERVE_MILLISECONDS".into(), "6570".into()));
+    let registry = yadgar_recall::registry::Registry::from_lookup(|k| {
+        vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+    })
+    .expect("a complete registry");
+
+    assert_eq!(
+        rotate::watch_set(None, &registry.tls(), &config).watched(),
+        vec![
+            mount.path("ca.pem").as_path(),
+            mount.path("rank-ca.pem").as_path(),
+            mount.path("tag-ca.pem").as_path(),
+            config.path(),
+        ],
+        "each upstream's CA bundle is watched, in registration order, then rank's and tag's"
+    );
+}
+
+/// THE CRATE HAS NO STORE (plan § R2; D4): `cargo tree` over every edge kind
+/// names neither `sqlx` nor `yadgar-store`. recall has no -db twin
+/// (ADR-1652) and reads only what its providers answer.
+#[test]
+fn cargo_tree_has_no_sqlx_and_no_yadgar_store() {
+    let output = std::process::Command::new(env!("CARGO"))
+        .args([
+            "tree",
+            "--locked",
+            "--offline",
+            "--edges",
+            "all",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}",
+            "--manifest-path",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+        ])
+        .output()
+        .expect("cargo tree must run");
+    assert!(
+        output.status.success(),
+        "cargo tree failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let tree = String::from_utf8(output.stdout).expect("cargo tree prints UTF-8");
+    assert!(
+        tree.lines().any(|l| l.starts_with("tonic ")),
+        "the tree must list the crate's dependencies, or this proves nothing"
+    );
+    for banned in ["sqlx", "yadgar-store"] {
+        assert!(
+            !tree.lines().any(|l| l
+                .split_whitespace()
+                .next()
+                .is_some_and(|name| name == banned || name.starts_with(&format!("{banned}-")))),
+            "{banned} is in recall's dependency tree"
+        );
+    }
 }

@@ -31,7 +31,7 @@
 //! **THE CLIENT CERTIFICATE IS THE MEMBER WITH THE WORST FAILURE.** ADR-0516
 //! records that an expired CLIENT leaf STOPS a hop rather than degrading it, so
 //! a process that read it once and never again keeps serving perfectly and
-//! stops being able to reach its own store — on a date, with nothing having
+//! stops being able to reach its upstreams — on a date, with nothing having
 //! warned. The serving leaf is the milder case this module was written for.
 //!
 //! # WHY THE SET IS A FUNCTION AND NOT A RUN OF STATEMENTS IN `main`
@@ -119,10 +119,21 @@ impl Material for UpstreamTls {
 /// first polls would put the rest of boot inside a window where a kubelet swap
 /// quietly becomes the baseline, and the real rotation would never be noticed.
 // ADR-0523-LIBRARY-WATCHED: yadgar_lifecycle::serve_tls::ServerTls
+///
+/// **ONE ENTRY PER UPSTREAM (R2).** `upstreams` is every provider's transport,
+/// then `rank`'s and `tag`'s (`Registry::tls`), each `None` when that hop is
+/// cleartext. A provider added to the registry joins the set with no change
+/// here.
 pub fn watch_set(
     listener: Option<&ServerTls>,
-    upstream: Option<&UpstreamTls>,
+    upstreams: &[Option<&UpstreamTls>],
     config: &Configuration,
 ) -> Inputs {
-    Inputs::of(SERVICE, &[&listener, &upstream, config])
+    let mut materials: Vec<&dyn Material> = Vec::with_capacity(upstreams.len() + 2);
+    materials.push(&listener);
+    for upstream in upstreams {
+        materials.push(upstream);
+    }
+    materials.push(config);
+    Inputs::of(SERVICE, &materials)
 }

@@ -74,7 +74,7 @@ spec:
       # cannot be granted a permission without granting it to all of them.
       serviceAccountName: {{ .Chart.Name }}
       # NO SERVICE ACCOUNT TOKEN IN THIS POD. This binary calls no Kubernetes
-      # API: it serves gRPC, dials `recall-db`, and reads its configuration from
+      # API: it serves gRPC, dials its upstreams, and reads its configuration from
       # environment variables and mounted files. Mounting a token it does not
       # use hands a credential to anything that reaches the filesystem.
       #
@@ -189,16 +189,60 @@ spec:
             - name: grpc
               containerPort: 50052
           env:
-            - name: RECALL_DB_HOST
-              value: {{ .Values.recallDb.host | quote }}
-            - name: RECALL_DB_PORT
-              value: {{ .Values.recallDb.port | int64 | quote }}
-            # NO COMPILED-IN DEFAULT (ADR-0569, ADR-0925 Q-C1): the binary refuses
-            # an unset value, so this renders from `recallDb.requestTimeoutSeconds`
-            # unconditionally. Bounded 14..=59 in `values.schema.json`; default 14
-            # (ADR-1006: below the gateway's 16 for this hop).
-            - name: RECALL_DB_REQUEST_TIMEOUT_SECONDS
-              value: {{ .Values.recallDb.requestTimeoutSeconds | quote }}
+            {{- /* THE UPSTREAMS (recall R2): every provider in `providerOrder` (the
+            registration order, ADR-1660), then `rank` and `tag`. One list, so the env,
+            the mounts and the volumes below range over the same set. `prefix` names
+            the variables (`PROVIDER_<N>`: the name upper-cased, `-` mapped to `_`),
+            `volume` names the mounts. `templates/render-checks.yaml` has already
+            refused a name with no block, so `index` finds one. */}}
+            {{- $upstreams := list }}
+            {{- range $name := .Values.providerOrder }}
+            {{- $upstreams = append $upstreams (dict "prefix" (printf "PROVIDER_%s" (upper (replace "-" "_" $name))) "block" (index $.Values.providers $name) "volume" (printf "provider-%s" $name)) }}
+            {{- end }}
+            {{- $upstreams = append $upstreams (dict "prefix" "RANK" "block" .Values.rank "volume" "rank") }}
+            {{- $upstreams = append $upstreams (dict "prefix" "TAG" "block" .Values.tag "volume" "tag") }}
+            # THE PROVIDER REGISTRY (ADR-1660): the names in registration order,
+            # and the per-provider candidate cap.
+            - name: RECALL_PROVIDERS
+              value: {{ join "," .Values.providerOrder | quote }}
+            - name: RECALL_PROVIDER_LIMIT
+              value: {{ .Values.providerLimit | int64 | quote }}
+            # ADR-1663: the time kept back from the fan-out for rank.
+            - name: RECALL_RANK_RESERVE_MILLISECONDS
+              value: {{ .Values.rank.reserveMilliseconds | int64 | quote }}
+            {{- range $u := $upstreams }}
+            # The headless Service (D23), its port, and the ceiling on one call
+            # (ADR-0925; no compiled-in default, ADR-0569).
+            - name: {{ $u.prefix }}_HOST
+              value: {{ $u.block.host | quote }}
+            - name: {{ $u.prefix }}_PORT
+              value: {{ $u.block.port | int64 | quote }}
+            - name: {{ $u.prefix }}_REQUEST_TIMEOUT_SECONDS
+              value: {{ $u.block.requestTimeoutSeconds | int64 | quote }}
+            # RENDERED UNCONDITIONALLY, NEVER BEHIND `tls.enabled` (ADR-0845):
+            # the binary refuses an absent value rather than defaulting to
+            # cleartext. `templates/render-checks.yaml` is its named refusal.
+            - name: {{ $u.prefix }}_TLS_ENABLED
+              value: {{ ternary "1" "0" (and (kindIs "map" $u.block.tls) $u.block.tls.enabled) | quote }}
+            {{- if and (kindIs "map" $u.block.tls) $u.block.tls.enabled }}
+            # A PATH, never an issuer-specific resource (D80).
+            - name: {{ $u.prefix }}_TLS_CA_FILE
+              value: /var/run/config/{{ $u.volume }}-ca/ca.pem
+            {{- end }}
+            {{- if and (kindIs "map" $u.block.tls) $u.block.tls.enabled $u.block.tls.clientCertSecret }}
+            # WHO recall SAYS IT IS ON THIS HOP (ADR-0516), rendered only when a
+            # Secret is named. The binary refuses one path without the other.
+            - name: {{ $u.prefix }}_TLS_CLIENT_CERT_FILE
+              value: /var/run/secrets/{{ $u.volume }}-client-cert/client.crt
+            - name: {{ $u.prefix }}_TLS_CLIENT_KEY_FILE
+              value: /var/run/secrets/{{ $u.volume }}-client-cert/client.key
+            {{- end }}
+            {{- if and (kindIs "map" $u.block.tls) $u.block.tls.domain }}
+            # Only when the certificate names something other than `host`.
+            - name: {{ $u.prefix }}_TLS_DOMAIN
+              value: {{ $u.block.tls.domain | quote }}
+            {{- end }}
+            {{- end }}
             # STATED HERE BECAUSE THE BINARY NO LONGER CARRIES A DEFAULT
             # (ADR-0569). Both used to fall back to a compiled-in value when
             # unset; that fallback is gone, so a value it renders nowhere is a
@@ -226,62 +270,10 @@ spec:
               value: {{ $limits.maxHeaderListBytes | int64 | quote }}
             - name: LISTEN_MAX_CONNECTION_AGE_SECS
               value: {{ $limits.maxConnectionAgeSeconds | int64 | quote }}
-            # THE HOP TO recall-db, which LISTEN_TLS_ENABLED below says nothing
-            # about: that one describes this pod's own listener.
-            #
-            # RENDERED UNCONDITIONALLY, NEVER BEHIND `recallDb.tls.enabled`
-            # (ADR-0845, C-SVb). The binary refuses to boot when
-            # RECALL_DB_TLS_ENABLED is absent or empty rather than defaulting to
-            # cleartext, so a chart that withheld this variable under an `if`
-            # would leave every deployment that has not cut over refusing to
-            # boot instead of dialling cleartext as before.
-            # `templates/render-checks.yaml` (K-1) is this value's named
-            # refusal; the `kindIs "map"` guard here only keeps a malformed
-            # `recallDb.tls` from raising a bare Go template error before that
-            # refusal is reached.
-            - name: RECALL_DB_TLS_ENABLED
-              value: {{ ternary "1" "0" (and (kindIs "map" .Values.recallDb.tls) .Values.recallDb.tls.enabled) | quote }}
-            {{- if and (kindIs "map" .Values.recallDb.tls) .Values.recallDb.tls.enabled }}
-            # A PATH, never an issuer-specific resource (D80). cert-manager
-            # writes this file in the reference deployment and a hand-assembled
-            # Secret writes it anywhere else; neither the chart nor the binary
-            # can tell the difference, which is the point.
-            - name: RECALL_DB_TLS_CA_FILE
-              value: /var/run/config/recall-db-ca/ca.pem
-            {{- end }}
-            {{- if and (kindIs "map" .Values.recallDb.tls) .Values.recallDb.tls.enabled .Values.recallDb.tls.clientCertSecret }}
-            # WHO THIS SERVICE SAYS IT IS ON THAT HOP — mutual TLS (ADR-0516),
-            # and a THIRD direction beside the two others in this file.
-            # LISTEN_TLS_* is what recall serves; RECALL_DB_TLS_CA_FILE is how recall
-            # verifies recall-db; these two are what recall PRESENTS so recall-db can
-            # authenticate the caller.
-            #
-            # RENDERED ONLY WHEN A SECRET IS NAMED, and
-            # `recallDb.tls.clientCertSecret` is EMPTY by default. So turning
-            # `recallDb.tls.enabled` on encrypts the hop and presents no identity,
-            # exactly as before; naming the Secret is a second, separately
-            # revertible lever. The binary refuses one path without the other, so
-            # the two are rendered together or not at all.
-            #
-            # PATHS, never an issuer-specific resource (D80), for the reason
-            # given on RECALL_DB_TLS_CA_FILE above.
-            - name: RECALL_DB_TLS_CLIENT_CERT_FILE
-              value: /var/run/secrets/client-cert/client.crt
-            - name: RECALL_DB_TLS_CLIENT_KEY_FILE
-              value: /var/run/secrets/client-cert/client.key
-            {{- end }}
-            {{- if and (kindIs "map" .Values.recallDb.tls) .Values.recallDb.tls.domain }}
-            # Only when the certificate names something other than the Service.
-            # Unset means "verify against recallDb.host", which is what makes a
-            # certificate issued for the Service name work while the balancer
-            # dials pod addresses.
-            - name: RECALL_DB_TLS_DOMAIN
-              value: {{ .Values.recallDb.tls.domain | quote }}
-            {{- end }}
             # THE OTHER DIRECTION: what a caller reaching THIS service gets.
             #
             # RENDERED UNCONDITIONALLY, NEVER BEHIND `tls.enabled` (ADR-0845,
-            # C-SVb), for the same reason as RECALL_DB_TLS_ENABLED above: the
+            # C-SVb), for the same reason as `<PREFIX>_TLS_ENABLED` above: the
             # binary refuses absence rather than defaulting to cleartext, so
             # withholding this under an `if` would leave every deployment that
             # has not cut over refusing to boot. `templates/render-checks.yaml`
@@ -330,12 +322,12 @@ spec:
             - name: LISTEN_TLS_CLIENT_CA_FILE
               value: /var/run/config/client-ca/ca.crt
             {{- end }}
-          # This service does NOT wait for recall-db before listening, so the port
+          # This service does NOT wait for its upstreams before listening, so the port
           # opening means "process up", not "dependency healthy" — deliberately.
-          # Blocking startup on a -db that is still migrating would turn one
+          # Blocking startup on an upstream that is still booting would turn one
           # module's slow boot into a cascading outage, and a pod stuck in
           # startup is one D68's autoscaler cannot help. A request that cannot
-          # reach the store fails with UNAVAILABLE, which is recoverable.
+          # reach an upstream fails or degrades, which is recoverable.
           #
           # A tcpSocket probe is still the right one once tls.enabled is set: it
           # completes a TCP connection and no handshake, so it neither needs a
@@ -496,25 +488,23 @@ spec:
             - name: config-shared
               mountPath: /etc/yadgar/config/shared
               readOnly: true
-            {{- if and (kindIs "map" .Values.recallDb.tls) .Values.recallDb.tls.enabled }}
+            {{- range $u := $upstreams }}
+            {{- if and (kindIs "map" $u.block.tls) $u.block.tls.enabled }}
             # A DIRECTORY MOUNT, never subPath. A subPath mount is a one-time
-            # copy that kubelet never refreshes, so the bundle would freeze at
-            # whatever it was when the pod started and a rotated authority would
+            # copy that kubelet never refreshes, so a rotated authority would
             # never reach this process.
-            - name: recall-db-ca
-              mountPath: /var/run/config/recall-db-ca
+            - name: {{ $u.volume }}-ca
+              mountPath: /var/run/config/{{ $u.volume }}-ca
               readOnly: true
             {{- end }}
-            {{- if and (kindIs "map" .Values.recallDb.tls) .Values.recallDb.tls.enabled .Values.recallDb.tls.clientCertSecret }}
+            {{- if and (kindIs "map" $u.block.tls) $u.block.tls.enabled $u.block.tls.clientCertSecret }}
             # A DIRECTORY MOUNT, never subPath — and here the rule is at its most
-            # expensive to break. A subPath mount is a one-time copy kubelet
-            # never refreshes, so a renewed CLIENT certificate would never reach
-            # this process; ADR-0516 makes that an expired leaf that STOPS the
-            # hop to recall-db rather than one that merely weakens it. The rotation
-            # watcher only works because this is a directory.
-            - name: client-cert
-              mountPath: /var/run/secrets/client-cert
+            # expensive to break: an expired client leaf STOPS the hop
+            # (ADR-0516), and the rotation watcher only works on a directory.
+            - name: {{ $u.volume }}-client-cert
+              mountPath: /var/run/secrets/{{ $u.volume }}-client-cert
               readOnly: true
+            {{- end }}
             {{- end }}
             {{- if and (kindIs "map" .Values.tls) .Values.tls.enabled }}
             # A DIRECTORY MOUNT for the same reason, and here it matters more: a
@@ -538,53 +528,43 @@ spec:
         - name: config-shared
           configMap:
             name: shared
-        {{- if and (kindIs "map" .Values.recallDb.tls) .Values.recallDb.tls.enabled }}
-        - name: recall-db-ca
+        {{- range $u := $upstreams }}
+        {{- if and (kindIs "map" $u.block.tls) $u.block.tls.enabled }}
+        - name: {{ $u.volume }}-ca
           secret:
-            secretName: {{ required "recallDb.tls.caSecret holds the CA bundle recall-db is verified against and must be set whenever recallDb.tls.enabled is; see the chart's values.yaml" .Values.recallDb.tls.caSecret }}
+            # `render-checks.yaml` refuses an empty `caSecret` or `caSecretKey`
+            # while `tls.enabled` is true, naming the block.
+            secretName: {{ $u.block.tls.caSecret | quote }}
             # OPTIONAL, and that is not laxity — it is which error the operator
             # gets. A required mount that cannot be satisfied leaves the pod in
             # ContainerCreating with a FailedMount event about a volume. An
             # optional one mounts an empty directory, the binary finds no file
-            # at RECALL_DB_TLS_CA_FILE, and it exits at boot naming THAT PATH and
-            # saying that TLS was asked for so cleartext is not the answer.
-            # Neither starts; only one of them explains itself. There is no
-            # third outcome in which this pod serves traffic over an
-            # unencrypted connection it was told to encrypt.
+            # at `<PREFIX>_TLS_CA_FILE`, and it exits at boot naming THAT PATH.
+            # There is no outcome in which this pod dials in cleartext a hop it
+            # was told to encrypt.
             optional: true
-            # ONE KEY, not the whole Secret. The Secret this usually names also
-            # holds a PRIVATE KEY, and this pod has no business being able to
-            # read it. Selecting a single key is what keeps it out, and it is
-            # also what renames whatever the issuer called it to the `ca.pem`
-            # that RECALL_DB_TLS_CA_FILE names.
+            # ONE KEY, not the whole Secret: the Secret this usually names also
+            # holds the upstream's PRIVATE KEY, and this pod has no business
+            # reading it.
             items:
-              - key: {{ required "recallDb.tls.caSecretKey names the key inside recallDb.tls.caSecret that holds the CA bundle and must be set whenever recallDb.tls.enabled is; see the chart's values.yaml" .Values.recallDb.tls.caSecretKey | quote }}
+              - key: {{ $u.block.tls.caSecretKey | quote }}
                 path: ca.pem
         {{- end }}
-        {{- if and (kindIs "map" .Values.recallDb.tls) .Values.recallDb.tls.enabled .Values.recallDb.tls.clientCertSecret }}
-        - name: client-cert
+        {{- if and (kindIs "map" $u.block.tls) $u.block.tls.enabled $u.block.tls.clientCertSecret }}
+        - name: {{ $u.volume }}-client-cert
           secret:
-            secretName: {{ .Values.recallDb.tls.clientCertSecret }}
-            # OPTIONAL, and it means the same thing it means on the CA above: the
-            # process MUST NOT START without a usable identity once one has been
-            # asked for, and optional is simply which error says so. A required
-            # mount that cannot be satisfied leaves the pod in ContainerCreating
-            # with a FailedMount event about a volume; an optional one mounts an
-            # empty directory, the binary finds no file at
-            # RECALL_DB_TLS_CLIENT_CERT_FILE, and `yadgar_dial::connect_tls`
-            # refuses naming THAT PATH. Neither starts; only one explains itself.
-            # There is no third outcome in which this pod dials recall-db without
-            # the identity it was told to present.
+            secretName: {{ $u.block.tls.clientCertSecret | quote }}
+            # OPTIONAL for the same reason as the CA above: the binary refuses
+            # a missing file naming its path.
             optional: true
-            # BOTH KEYS, because a certificate cannot be presented without the
-            # key that proves it. This is this pod's OWN key, which is what makes
-            # it different from the CA mount above — that one selects a single
-            # key precisely to keep recall-db's private key out of this pod.
+            # BOTH KEYS: this is this pod's OWN key, and a certificate cannot
+            # be presented without it.
             items:
-              - key: {{ required "recallDb.tls.clientCertSecretKey names the key inside recallDb.tls.clientCertSecret that holds the client certificate and must be set whenever recallDb.tls.clientCertSecret is; see the chart's values.yaml" .Values.recallDb.tls.clientCertSecretKey | quote }}
+              - key: {{ $u.block.tls.clientCertSecretKey | quote }}
                 path: client.crt
-              - key: {{ required "recallDb.tls.clientKeySecretKey names the key inside recallDb.tls.clientCertSecret that holds the client private key and must be set whenever recallDb.tls.clientCertSecret is; see the chart's values.yaml" .Values.recallDb.tls.clientKeySecretKey | quote }}
+              - key: {{ $u.block.tls.clientKeySecretKey | quote }}
                 path: client.key
+        {{- end }}
         {{- end }}
         {{- if and (kindIs "map" .Values.tls) .Values.tls.enabled }}
         - name: serving-cert
@@ -614,7 +594,7 @@ spec:
         # `optional` or `required` (B-U5, ADR-0854), read from
         # LISTEN_TLS_CLIENT_CA_FILE. A PATH, never a PEM (D80).
         #
-        # NOT `optional: true`, unlike `serving-cert` and `recall-db-ca` above —
+        # NOT `optional: true`, unlike `serving-cert` and the upstream CAs above —
         # and deliberately so (coordinator convention). Those two are
         # rendered whenever their PARENT toggle is on, so an adopter who
         # turned TLS on before issuing the certificate meets an expected,
