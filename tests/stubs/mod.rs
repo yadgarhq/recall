@@ -281,7 +281,11 @@ pub struct TagStub {
     pub expand: Probe<ExpandTagsRequest>,
     pub batch: Probe<BatchGetTagsRequest>,
     expansion: Mutex<Option<Expansion>>,
+    /// When set, `ExpandTags` answers exactly these, whatever it was asked.
+    raw: Mutex<Option<Vec<TagExpansion>>>,
     batch_fails: Mutex<Option<Code>>,
+    expand_delay: Mutex<Duration>,
+    batch_delay: Mutex<Duration>,
 }
 
 impl TagStub {
@@ -302,6 +306,30 @@ impl TagStub {
     pub fn batch_fails(&self, code: Code) {
         *self.batch_fails.lock().unwrap() = Some(code);
     }
+
+    /// `ExpandTags` answers exactly `expansions` (name, ids), whatever it was
+    /// asked: a tag that answers fewer expansions than names.
+    pub fn expands_raw(&self, expansions: &[(&str, &[&str])]) {
+        let raw = expansions
+            .iter()
+            .map(|(name, ids)| TagExpansion {
+                name: name.to_string(),
+                canonical_id: ids.first().map(|i| i.to_string()).unwrap_or_default(),
+                ids: Some(TagIdSet {
+                    ids: ids.iter().map(|i| i.to_string()).collect(),
+                }),
+            })
+            .collect();
+        *self.raw.lock().unwrap() = Some(raw);
+    }
+
+    pub fn expand_delay(&self, delay: Duration) {
+        *self.expand_delay.lock().unwrap() = delay;
+    }
+
+    pub fn batch_delay(&self, delay: Duration) {
+        *self.batch_delay.lock().unwrap() = delay;
+    }
 }
 
 /// The row `TagStub` answers for an id: its name is the id with `name:` before it.
@@ -319,7 +347,12 @@ impl TagService for Svc<TagStub> {
         request: Request<ExpandTagsRequest>,
     ) -> Result<Response<ExpandTagsResponse>, Status> {
         let guard = self.expand.enter(&request);
+        let delay = *self.expand_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         guard.finish();
+        if let Some(expansions) = self.raw.lock().unwrap().clone() {
+            return Ok(Response::new(ExpandTagsResponse { expansions }));
+        }
         let expansion = self.expansion.lock().unwrap().clone();
         let map = match expansion {
             Some(Ok(map)) => map,
@@ -347,6 +380,8 @@ impl TagService for Svc<TagStub> {
         request: Request<BatchGetTagsRequest>,
     ) -> Result<Response<BatchGetTagsResponse>, Status> {
         let guard = self.batch.enter(&request);
+        let delay = *self.batch_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         guard.finish();
         if let Some(code) = *self.batch_fails.lock().unwrap() {
             return Err(Status::new(code, "tag stub refuses BatchGetTags"));
@@ -408,9 +443,23 @@ pub struct World {
     pub client: RecallServiceClient<Channel>,
 }
 
+/// The chart ceiling every upstream gets unless a case sets its own, in seconds.
+pub const CEILINGS: [u64; 4] = [15, 15, 15, 15];
+
 /// The registry a pod renders, with `memory`, `wiki`, `rank` and `tag` on the
-/// given ports and `RECALL_RANK_RESERVE_MILLISECONDS` = `reserve_ms`.
-pub fn registry(ports: [u16; 4], reserve_ms: u64) -> Registry {
+/// given ports and ceilings (seconds), and `RECALL_RANK_RESERVE_MILLISECONDS`
+/// = `reserve_ms`.
+pub fn registry(ports: [u16; 4], ceilings: [u64; 4], reserve_ms: u64) -> Registry {
+    registry_at(["127.0.0.1"; 4], ports, ceilings, reserve_ms)
+}
+
+/// [`registry`] with each upstream's host as well.
+pub fn registry_at(
+    hosts: [&str; 4],
+    ports: [u16; 4],
+    ceilings: [u64; 4],
+    reserve_ms: u64,
+) -> Registry {
     let mut env: HashMap<String, String> = HashMap::new();
     env.insert("RECALL_PROVIDERS".into(), "memory,wiki".into());
     env.insert("RECALL_PROVIDER_LIMIT".into(), "50".into());
@@ -418,13 +467,14 @@ pub fn registry(ports: [u16; 4], reserve_ms: u64) -> Registry {
         "RECALL_RANK_RESERVE_MILLISECONDS".into(),
         reserve_ms.to_string(),
     );
-    for (prefix, port) in ["PROVIDER_MEMORY", "PROVIDER_WIKI", "RANK", "TAG"]
-        .iter()
-        .zip(ports)
-    {
-        env.insert(format!("{prefix}_HOST"), "127.0.0.1".into());
+    let prefixes = ["PROVIDER_MEMORY", "PROVIDER_WIKI", "RANK", "TAG"];
+    for (((prefix, port), ceiling), host) in prefixes.iter().zip(ports).zip(ceilings).zip(hosts) {
+        env.insert(format!("{prefix}_HOST"), host.to_string());
         env.insert(format!("{prefix}_PORT"), port.to_string());
-        env.insert(format!("{prefix}_REQUEST_TIMEOUT_SECONDS"), "15".into());
+        env.insert(
+            format!("{prefix}_REQUEST_TIMEOUT_SECONDS"),
+            ceiling.to_string(),
+        );
         env.insert(format!("{prefix}_TLS_ENABLED"), "0".into());
     }
     Registry::from_lookup(|k| env.get(k).cloned()).expect("the test registry is valid")
@@ -432,6 +482,17 @@ pub fn registry(ports: [u16; 4], reserve_ms: u64) -> Registry {
 
 /// Start the four stubs and `recall`, with `reserve_ms` as the rank reserve.
 pub async fn world(reserve_ms: u64) -> World {
+    world_with(reserve_ms, CEILINGS, None).await
+}
+
+/// [`world`] with each upstream's ceiling (seconds), and optionally `wiki`
+/// registered at `wiki_at` (host, port) instead of its stub (which is then not
+/// served).
+pub async fn world_with(
+    reserve_ms: u64,
+    ceilings: [u64; 4],
+    wiki_at: Option<(&str, u16)>,
+) -> World {
     let memory = ProviderStub::new("memory");
     let wiki = ProviderStub::new("wiki");
     let rank = Arc::new(RankStub {
@@ -445,21 +506,39 @@ pub async fn world(reserve_ms: u64) -> World {
         expand: Probe::new(),
         batch: Probe::new(),
         expansion: Mutex::new(None),
+        raw: Mutex::new(None),
         batch_fails: Mutex::new(None),
+        expand_delay: Mutex::new(Duration::ZERO),
+        batch_delay: Mutex::new(Duration::ZERO),
     });
+    let wiki_host = wiki_at.map_or("127.0.0.1", |(host, _)| host);
+    let wiki_port = match wiki_at {
+        Some((_, port)) => port,
+        None => {
+            serve(
+                Server::builder()
+                    .add_service(RetrievalProviderServiceServer::new(Svc(wiki.clone()))),
+            )
+            .await
+        }
+    };
     let ports = [
         serve(
             Server::builder().add_service(RetrievalProviderServiceServer::new(Svc(memory.clone()))),
         )
         .await,
-        serve(
-            Server::builder().add_service(RetrievalProviderServiceServer::new(Svc(wiki.clone()))),
-        )
-        .await,
+        wiki_port,
         serve(Server::builder().add_service(RankServiceServer::new(Svc(rank.clone())))).await,
         serve(Server::builder().add_service(TagServiceServer::new(Svc(tag.clone())))).await,
     ];
-    let upstreams = connect_all(&registry(ports, reserve_ms)).await.unwrap();
+    let upstreams = connect_all(&registry_at(
+        ["127.0.0.1", wiki_host, "127.0.0.1", "127.0.0.1"],
+        ports,
+        ceilings,
+        reserve_ms,
+    ))
+    .await
+    .unwrap();
     let client = recall_client(upstreams.clone()).await;
     World {
         memory,

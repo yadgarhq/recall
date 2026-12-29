@@ -4,7 +4,12 @@
 //!
 //! **THE FILTER FAILS CLOSED, THE NAMES FAIL OPEN.** A dropped filter would
 //! return records the caller did not ask for, so an `ExpandTags` outage is
-//! `UNAVAILABLE` and no provider is called (RULED by ADR-1800). The names are
+//! `UNAVAILABLE` and no provider is called (RULED by ADR-1800). An `ExpandTags`
+//! cut at `recall`'s own deadline-derived bound is `DEADLINE_EXCEEDED` instead,
+//! as step 7 answers for providers (#1398, decided under ADR-1804, option
+//! (b)); tag answering `DEADLINE_EXCEEDED` by itself is still an outage. An
+//! answer with fewer expansions than distinct names would drop a filter, so it
+//! is an outage too. The names are
 //! decoration on an answer that is already right, so a `BatchGetTags` failure
 //! leaves the answer OK, with the ids, no rows and a warning.
 
@@ -40,7 +45,9 @@ pub enum Filter {
 /// # Errors
 ///
 /// `INVALID_ARGUMENT` and `RESOURCE_EXHAUSTED` from `tag` pass through with
-/// their message (D-R1a). Anything else, including no time left, is a tag
+/// their message (D-R1a). A call cut at `recall`'s own bound, or with no time
+/// left to send it, is `DEADLINE_EXCEEDED` (#1398). Anything else, tag's own
+/// `DEADLINE_EXCEEDED` included, and an answer that misses a name, is a tag
 /// outage: `UNAVAILABLE`.
 pub async fn expand(
     tag: &Dialled,
@@ -61,6 +68,14 @@ pub async fn expand(
     })
     .await
     .map_err(refusal)?;
+    let distinct = distinct_names(names);
+    if response.expansions.len() != distinct {
+        return Err(Status::unavailable(format!(
+            "tag answered {} expansions for {distinct} distinct require_tags; recall filters \
+             nothing rather than drop a filter, so no provider was called (ADR-1800)",
+            response.expansions.len()
+        )));
+    }
     let sets: Vec<TagIdSet> = response
         .expansions
         .into_iter()
@@ -72,9 +87,23 @@ pub async fn expand(
     Ok(Filter::Sets(sets))
 }
 
+/// How many expansions `tag` answers for `names`: one per distinct name after
+/// its normalisation (trim, lowercase; `tag/v1` `TagExpansion.name`). NFC is
+/// not applied here: a name it would change is not ASCII, and tag refuses a
+/// name outside `[a-z0-9.:-]` with `INVALID_ARGUMENT` before it answers.
+fn distinct_names(names: &[String]) -> usize {
+    let normalised: std::collections::HashSet<String> =
+        names.iter().map(|n| n.trim().to_lowercase()).collect();
+    normalised.len()
+}
+
 /// The status a failed `ExpandTags` becomes.
 fn refusal(failure: Failure) -> Status {
     match failure {
+        Failure::Bound => Status::deadline_exceeded(format!(
+            "tag ExpandTags {}; no provider was called (#1398)",
+            Failure::Bound.describe()
+        )),
         Failure::Status(status)
             if matches!(
                 status.code(),

@@ -7,7 +7,7 @@ use std::net::TcpListener;
 
 use tonic::Code;
 
-use stubs::{ask, cand, recall_client, registry, urns, world};
+use stubs::{ask, cand, recall_client, registry, urns, world, CEILINGS};
 use yadgar_recall::upstream::connect_all;
 
 const RESERVE_MS: u64 = 500;
@@ -116,9 +116,13 @@ async fn upstreams_where_nothing_listens_are_unavailable_at_the_request() {
             .unwrap()
             .port()
     };
-    let upstreams = connect_all(&registry([dead(), dead(), dead(), dead()], RESERVE_MS))
-        .await
-        .unwrap();
+    let upstreams = connect_all(&registry(
+        [dead(), dead(), dead(), dead()],
+        CEILINGS,
+        RESERVE_MS,
+    ))
+    .await
+    .unwrap();
     let mut client = recall_client(upstreams).await;
     let error = client.recall(ask("borrow", 10)).await.unwrap_err();
     assert_eq!(error.code(), Code::Unavailable, "{error:?}");
@@ -177,4 +181,45 @@ async fn rank_down_still_takes_the_limit() {
         .unwrap()
         .into_inner();
     assert_eq!(urns(&answer.hits), ["m1", "w1"]);
+}
+
+/// tag answering DEADLINE_EXCEEDED by itself, early, is a tag outage:
+/// UNAVAILABLE, not recall's own bound (#1398).
+#[tokio::test]
+async fn tags_own_deadline_exceeded_on_expand_is_unavailable() {
+    let mut w = world(RESERVE_MS).await;
+    w.tag
+        .expand_fails(Code::DeadlineExceeded, "tag stub: tag-db took too long");
+    let mut req = ask("borrow", 10);
+    req.require_tags = vec!["rust".into()];
+    let error = w.client.recall(req).await.unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable, "{error:?}");
+    assert!(
+        error.message().contains("tag-db took too long"),
+        "{error:?}"
+    );
+    assert_eq!(w.memory.probe.calls() + w.wiki.probe.calls(), 0);
+}
+
+/// An `ExpandTags` answer with fewer expansions than distinct names would drop
+/// a filter: fail closed, UNAVAILABLE, no provider called (ADR-1800). Names
+/// that tag normalises to one ("Rust", " rust") count once, so they are not
+/// refused.
+#[tokio::test]
+async fn an_expansion_missing_a_name_fails_closed() {
+    let mut w = world(RESERVE_MS).await;
+    w.tag.expands_raw(&[("rust", &["id:rust"])]);
+    let mut req = ask("borrow", 10);
+    req.require_tags = vec!["rust".into(), "decision".into()];
+    let error = w.client.recall(req.clone()).await.unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable, "{error:?}");
+    assert_eq!(w.memory.probe.calls() + w.wiki.probe.calls(), 0);
+
+    req.require_tags = vec!["Rust".into(), " rust".into()];
+    w.client.recall(req).await.unwrap();
+    assert_eq!(
+        w.memory.probe.calls(),
+        1,
+        "one normalised name, one expansion"
+    );
 }
