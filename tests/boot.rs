@@ -200,6 +200,10 @@ async fn with_no_upstream_listening_the_boot_succeeds_serving_health_and_an_unim
         .await
         .expect_err("Recall is a stub before R3");
     assert_eq!(error.code(), Code::Unimplemented, "{error:?}");
+    // tonic answers UNIMPLEMENTED for ANY unrouted path, so the code alone
+    // cannot tell the stub from a server that serves no RecallService: the
+    // message is the stub's own.
+    assert_eq!(error.message(), yadgar_recall::service::NOT_YET);
     booted.terminate();
 }
 

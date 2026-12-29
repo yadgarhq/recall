@@ -232,6 +232,12 @@ def test_egress_reaches_memory_rank_and_tag_on_50052_and_dns(tmp_path):
         } in rules, app
     dns = rules[-1]
     assert dns["ports"] == [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]
+    assert dns["to"] == [
+        {
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+            "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+        }
+    ]
     assert len(rules) == 4, rules
 
 

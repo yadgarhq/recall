@@ -154,7 +154,7 @@ fn each_rank_tag_and_bound_variable_unset_refuses_naming_it() {
 }
 
 #[test]
-fn five_providers_at_fifty_pass_ranks_cap_and_four_do_not() {
+fn five_providers_at_fifty_refuse_naming_ranks_cap_and_four_or_five_at_forty_do_not() {
     assert_eq!(RANK_DOCUMENT_CAP, 200);
     let five = ["a", "b", "c", "d", "e"];
     let line = refusal(&env(&five), "5 x 50");
@@ -226,4 +226,25 @@ fn a_provider_dialled_over_tls_carries_its_own_bundle() {
         std::path::Path::new("/var/run/config/provider-memory-ca/ca.pem")
     );
     assert!(registry.rank.tls.is_none(), "rank's flag is its own");
+}
+
+/// ADR-0845: an unset `_TLS_ENABLED` refusal names the variable AND the chart
+/// key that renders it, as the timeout refusal does.
+#[test]
+fn an_unset_tls_flag_refuses_naming_the_variable_and_the_chart_key() {
+    for (key, chart) in [
+        (
+            "PROVIDER_MEMORY_TLS_ENABLED",
+            "providers.memory.tls.enabled",
+        ),
+        ("RANK_TLS_ENABLED", "rank.tls.enabled"),
+        ("TAG_TLS_ENABLED", "tag.tls.enabled"),
+    ] {
+        let line = refusal(&without(env(&["memory"]), key), key);
+        assert!(line.contains(key), "{key}: {line}");
+        assert!(
+            line.contains(&format!("`{chart}`")),
+            "{key} names {chart}: {line}"
+        );
+    }
 }

@@ -30,7 +30,7 @@
 
 use std::time::Duration;
 
-use crate::upstream::UpstreamTls;
+use crate::upstream::{TlsConfigError, UpstreamTls};
 
 /// The variable that lists the providers.
 pub const RECALL_PROVIDERS: &str = "RECALL_PROVIDERS";
@@ -172,7 +172,14 @@ impl UpstreamConfig {
             &format!("{chart_block}.requestTimeoutSeconds"),
         )
         .map_err(|e| e.to_string())?;
-        let tls = UpstreamTls::from_lookup(prefix, lookup).map_err(|e| e.to_string())?;
+        // ADR-0845: the refusal names the variable AND the chart key that
+        // renders it, as the timeout refusal above does.
+        let tls = UpstreamTls::from_lookup(prefix, lookup).map_err(|e| match e {
+            TlsConfigError::EnabledNotBoolean(..) => {
+                format!("{e} For this upstream that key is `{chart_block}.tls.enabled`.")
+            }
+            other => other.to_string(),
+        })?;
         Ok(Self {
             prefix: prefix.to_string(),
             host,
