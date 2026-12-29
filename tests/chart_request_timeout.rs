@@ -1,6 +1,6 @@
-//! The chart's `recallDb.requestTimeoutSeconds` is bounded by the dial this
-//! binary pins, and this is where that bound stops being a comment (ADR-0925
-//! Q-C1, ledger 1490).
+//! Each upstream's `requestTimeoutSeconds` in the chart — `providers.memory`,
+//! `rank` and `tag` (recall R2) — is bounded by the dial this binary pins, and
+//! this is where that bound stops being a comment (ADR-0925 Q-C1, ledger 1490).
 //!
 //! `chart/values.schema.json` states a `minimum` and a `maximum`; `yadgar_dial`
 //! states the same two numbers as `min_request_timeout()` and
@@ -16,124 +16,154 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
+/// The upstream blocks, as key paths, with the variable prefix each renders
+/// under.
+const BLOCKS: [(&[&str], &str); 3] = [
+    (&["providers", "memory"], "PROVIDER"),
+    (&["rank"], "RANK"),
+    (&["tag"], "TAG"),
+];
+
 fn read(relative: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative);
     std::fs::read_to_string(&path)
         .unwrap_or_else(|why| panic!("{} must be readable: {why}", path.display()))
 }
 
-fn schema_property() -> Value {
+fn block<'a>(root: &'a Value, path: &[&str]) -> &'a Value {
+    let mut node = root;
+    for step in path {
+        node = &node["properties"][step];
+    }
+    assert!(node.is_object(), "no `{}` block", path.join("."));
+    node
+}
+
+#[test]
+fn every_upstream_timeout_is_required_and_bounded_by_the_dial() {
     let schema: Value = serde_json::from_str(&read("chart/values.schema.json"))
         .expect("chart/values.schema.json must be valid JSON");
-    let block = &schema["properties"]["recallDb"];
-    assert!(block.is_object(), "the schema has no `recallDb` block");
-    assert!(
-        block["required"]
-            .as_array()
-            .is_some_and(|r| r.iter().any(|k| k == "requestTimeoutSeconds")),
-        "`recallDb.requestTimeoutSeconds` must be `required`: the binary has no default (ADR-0569)"
-    );
-    block["properties"]["requestTimeoutSeconds"].clone()
+    for (path, _) in BLOCKS {
+        let key = path.join(".");
+        let node = block(&schema, path);
+        assert!(
+            node["required"]
+                .as_array()
+                .is_some_and(|r| r.iter().any(|k| k == "requestTimeoutSeconds")),
+            "`{key}.requestTimeoutSeconds` must be `required`: the binary has no default \
+             (ADR-0569)"
+        );
+        let property = &node["properties"]["requestTimeoutSeconds"];
+        assert_eq!(property["type"], "integer", "{key}");
+        assert!(
+            property.get("default").is_none(),
+            "{key}: no schema default"
+        );
+        let minimum = property["minimum"].as_u64().expect("`minimum` must be set");
+        let maximum = property["maximum"].as_u64().expect("`maximum` must be set");
+        assert_eq!(
+            minimum,
+            yadgar_dial::min_request_timeout().as_secs(),
+            "{key}: the chart's minimum is not the floor the pinned dial refuses below"
+        );
+        assert_eq!(
+            maximum,
+            yadgar_dial::max_request_timeout().as_secs(),
+            "{key}: the chart's maximum is not the ceiling the pinned dial refuses above"
+        );
+        assert_eq!(
+            minimum, 14,
+            "the floor moved; see the dial's keepalive derivation"
+        );
+        assert_eq!(
+            maximum, 59,
+            "the ceiling moved; it sits below the 60s ingress idle timeout"
+        );
+    }
 }
 
-#[test]
-fn the_schema_bounds_are_the_dial_bounds() {
-    let property = schema_property();
-    assert_eq!(property["type"], "integer");
-    let minimum = property["minimum"].as_u64().expect("`minimum` must be set");
-    let maximum = property["maximum"].as_u64().expect("`maximum` must be set");
-
-    assert_eq!(
-        minimum,
-        yadgar_dial::min_request_timeout().as_secs(),
-        "the chart's minimum is not the floor the pinned dial refuses below"
-    );
-    assert_eq!(
-        maximum,
-        yadgar_dial::max_request_timeout().as_secs(),
-        "the chart's maximum is not the ceiling the pinned dial refuses above"
-    );
-    assert_eq!(
-        minimum, 14,
-        "the floor moved; see the dial's keepalive derivation"
-    );
-    assert_eq!(
-        maximum, 59,
-        "the ceiling moved; it sits below the 60s ingress idle timeout"
-    );
-}
-
-/// The default is stated in `chart/values.yaml`, inside the `recallDb:` block.
-fn values_default() -> u64 {
-    let values = read("chart/values.yaml");
-    let mut in_block = false;
+/// Every `requestTimeoutSeconds:` line in `values.yaml`, with the key path of
+/// the blocks it sits in (by indentation). Comments and blank lines are
+/// skipped.
+fn values_timeouts() -> Vec<(Vec<String>, String)> {
+    let mut stack: Vec<(usize, String)> = Vec::new();
     let mut found = Vec::new();
-    for line in values.lines() {
-        if !line.starts_with(' ') && !line.starts_with('#') && !line.is_empty() {
-            in_block = line.starts_with("recallDb:");
+    for line in read("chart/values.yaml").lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
         }
-        if in_block {
-            if let Some(rest) = line.strip_prefix("  requestTimeoutSeconds:") {
-                found.push(
-                    rest.split('#')
-                        .next()
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string(),
-                );
-            }
+        let indent = line.len() - trimmed.len();
+        stack.retain(|(i, _)| *i < indent);
+        let Some((key, rest)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let value = rest.split('#').next().unwrap_or_default().trim();
+        if key == "requestTimeoutSeconds" {
+            found.push((
+                stack.iter().map(|(_, k)| k.clone()).collect(),
+                value.to_string(),
+            ));
+        } else if value.is_empty() {
+            stack.push((indent, key.to_string()));
         }
     }
+    found
+}
+
+/// The plan's "Request bounds": each inner hop defaults to 15 — strictly below
+/// the gateway's 16 for its hop to recall, so each hop times out before its
+/// caller, and inside dial's range.
+#[test]
+fn every_upstream_default_is_15_and_inside_the_bounds() {
+    let found = values_timeouts();
     assert_eq!(
         found.len(),
-        1,
-        "expected one `recallDb.requestTimeoutSeconds`, got {found:?}"
+        BLOCKS.len(),
+        "one default per upstream: {found:?}"
     );
-    found[0]
-        .parse()
-        .unwrap_or_else(|why| panic!("`{}` is not an integer: {why}", found[0]))
-}
-
-/// ADR-1006: the timeout chain shrinks inward, so this hop's default is 14 —
-/// below the gateway's 16 for its hop to recall, above recall-db's 12 s pool
-/// acquire, and exactly dial's floor. Neither neighbour's value is visible from
-/// this repository; the parent chart (`yadgarhq/yadgar`) is where a cross-chart
-/// check can compare them (ledger 1524).
-#[test]
-fn the_chart_default_is_14_and_inside_the_bounds() {
-    let default = values_default();
-    assert_eq!(default, 14, "the ruled default (ADR-1006) moved");
-    assert!(
-        (yadgar_dial::min_request_timeout().as_secs()
-            ..=yadgar_dial::max_request_timeout().as_secs())
-            .contains(&default),
-        "the chart default is outside the range the binary accepts"
-    );
-    assert!(
-        default > 12,
-        "the request timeout must stay above the -db's pool acquire timeout (12s, ADR-1006), or \
-         a request waiting on a pool slot is cut before the pool gives up"
-    );
-    assert!(
-        default < 16,
-        "the request timeout must stay below the gateway's 16s for its hop to recall (ADR-1006): \
-         each hop times out strictly before its caller"
-    );
+    for (path, _) in BLOCKS {
+        let (_, raw) = found
+            .iter()
+            .find(|(p, _)| p.iter().map(String::as_str).eq(path.iter().copied()))
+            .unwrap_or_else(|| panic!("{} has no default: {found:?}", path.join(".")));
+        let default: u64 = raw
+            .parse()
+            .unwrap_or_else(|why| panic!("`{raw}` is not an integer: {why}"));
+        assert_eq!(default, 15, "{}: the planned default moved", path.join("."));
+        assert!(
+            (yadgar_dial::min_request_timeout().as_secs()
+                ..=yadgar_dial::max_request_timeout().as_secs())
+                .contains(&default),
+            "the chart default is outside the range the binary accepts"
+        );
+        assert!(
+            default < 16,
+            "each hop must time out strictly before the gateway's 16s"
+        );
+    }
 }
 
 #[test]
-fn the_deployment_renders_the_variable_from_the_chart_key() {
+fn the_deployment_renders_each_variable_from_its_block() {
     let deployment = read("chart/templates/deployment.yaml");
     let at = deployment
-        .find("- name: RECALL_DB_REQUEST_TIMEOUT_SECONDS")
-        .expect("deployment.yaml must render RECALL_DB_REQUEST_TIMEOUT_SECONDS");
+        .find("- name: {{ $u.prefix }}_REQUEST_TIMEOUT_SECONDS")
+        .expect("deployment.yaml must render <PREFIX>_REQUEST_TIMEOUT_SECONDS for each upstream");
     let next: String = deployment[at..]
         .lines()
         .take(2)
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        next.contains(".Values.recallDb.requestTimeoutSeconds"),
-        "RECALL_DB_REQUEST_TIMEOUT_SECONDS is not rendered from `recallDb.requestTimeoutSeconds`: {next}"
+        next.contains("$u.block.requestTimeoutSeconds"),
+        "<PREFIX>_REQUEST_TIMEOUT_SECONDS is not rendered from the block's \
+         `requestTimeoutSeconds`: {next}"
     );
+    for (_, prefix) in BLOCKS {
+        assert!(
+            deployment.contains(&format!("\"{prefix}")),
+            "the upstream list in deployment.yaml names no `{prefix}` prefix"
+        );
+    }
 }

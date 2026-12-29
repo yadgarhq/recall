@@ -38,13 +38,11 @@
 # `podSelector` on `app: <name>`, so an operator with another caller overrides a
 # list instead of post-processing rendered YAML.
 #
-# NO EGRESS RULE, AND `policyTypes` IS WRITTEN OUT. Module egress policies are
-# declined: nothing here constrains this pod's own outbound traffic to
-# recall-db or kube-dns. `policyTypes: [Ingress]` is stated rather than inferred
-# because an omitted `policyTypes` derives the type set from which rule blocks
-# happen to be present — behaviour that changes when somebody adds a block, and
-# exactly the kind of implicit rule that makes a policy hard to reason about a
-# year later.
+# A SECOND POLICY, `<chart>-egress`, GOVERNS WHAT THIS POD DIALS (recall R2).
+# It admits the pods of every registered provider, `rank` and `tag` on their
+# ports, and DNS. `policyTypes` is written out on both because an omitted
+# `policyTypes` derives the type set from which rule blocks happen to be
+# present — behaviour that changes when somebody adds a block.
 #
 # THIS ADDS NO NAMESPACE-WIDE DEFAULT-DENY, and none is coming from this plan.
 # Each policy covers only the pods its own `podSelector` matches; a pod matched
@@ -139,4 +137,66 @@ spec:
             matchLabels:
               kubernetes.io/metadata.name: {{ .Values.networkPolicy.scrapeFrom.namespace }}
     {{- end }}
+---
+# THE EGRESS HALF (recall R2). recall dials each provider in `providerOrder`,
+# `rank` and `tag` (ADR-1799), and resolves their headless Service names, so
+# this admits exactly those: each upstream's pods (`app: <name>`, the label
+# each module's chart puts on its own pods) on the port its block names, and
+# DNS. Everything else this pod would dial is dropped.
+#
+# A PROVIDER ADDED TO THE REGISTRY JOINS THIS LIST WITH NO TEMPLATE CHANGE:
+# the rules range over `providerOrder`, the same list `RECALL_PROVIDERS`
+# renders from (ADR-1660, D10's "topology, not policy").
+#
+# DNS IS `k8s-app: kube-dns` IN `kube-system` on 53, UDP and TCP: the label
+# and namespace both kind's CoreDNS and EKS's carry. Without it the balancer
+# cannot resolve any upstream, and every hop fails as a timeout.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Chart.Name }}-egress
+  labels:
+    app: {{ .Chart.Name }}
+spec:
+  podSelector:
+    matchLabels:
+      app: {{ .Chart.Name }}
+  policyTypes:
+    - Egress
+  egress:
+    {{- range $name := .Values.providerOrder }}
+    - ports:
+        - protocol: TCP
+          port: {{ (index $.Values.providers $name).port | int64 }}
+      to:
+        - podSelector:
+            matchLabels:
+              app: {{ $name }}
+    {{- end }}
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.rank.port | int64 }}
+      to:
+        - podSelector:
+            matchLabels:
+              app: rank
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.tag.port | int64 }}
+      to:
+        - podSelector:
+            matchLabels:
+              app: tag
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
 {{- end }}

@@ -90,13 +90,13 @@ fn an_absent_client_auth_is_refused_naming_the_variable_and_the_chart_key() {
 /// A bare parse, named on the way out: the port is read before the shared
 /// document, so this also needs no mount namespace.
 #[test]
-fn an_unparsable_db_port_names_the_variable() {
+fn an_unparsable_provider_port_names_the_variable() {
     let mut vars = cleartext_env();
-    vars.retain(|(k, _)| *k != "RECALL_DB_PORT");
-    vars.push(("RECALL_DB_PORT", "abc"));
+    vars.retain(|(k, _)| *k != "PROVIDER_MEMORY_PORT");
+    vars.push(("PROVIDER_MEMORY_PORT", "abc"));
     let line = refusal_without_mounts(&vars);
     assert!(
-        line.contains("RECALL_DB_PORT is not a port number"),
+        line.contains("PROVIDER_MEMORY_PORT must be a whole number from 1 to 65535"),
         "the refusal must name the variable: {line}"
     );
 }
@@ -157,12 +157,15 @@ fn a_bind_failure_names_the_listen_address() {
     vars.push(("LISTEN", listen.as_str()));
 
     let mut booted = Booted::start(&vars);
-    // Fires regardless of whether the real bind that follows succeeds — see
-    // `serve_until_drained`, which logs it before spawning the server task.
-    booted.wait_until_listening();
+    // The listener is bound BEFORE "recall listening" is logged (see
+    // `serve_until_drained`), so a failed bind exits without ever logging it.
     let status = booted.wait_for_exit("on its own after the bind failed", MARGIN);
     let seen = booted.seen().join("\n");
     drop(holder);
+    assert!(
+        !seen.contains("\"recall listening\""),
+        "a failed bind must not log that the server is listening: {seen}"
+    );
 
     let line = refusal_line(status, &seen);
     assert!(
@@ -177,24 +180,24 @@ fn a_bind_failure_names_the_listen_address() {
     );
 }
 
-/// ADR-0925 Q-C1: `RECALL_DB_REQUEST_TIMEOUT_SECONDS` has no compiled-in default, so
+/// ADR-0925 Q-C1: `PROVIDER_MEMORY_REQUEST_TIMEOUT_SECONDS` has no compiled-in default, so
 /// each of these four values refuses the boot, naming the variable AND the
 /// chart key that renders it. Read before `shared.yaml`, so no mount namespace.
 #[test]
 fn a_missing_or_out_of_range_request_timeout_names_the_variable_and_the_chart_key() {
     for bad in [None, Some("0"), Some("13"), Some("60")] {
         let mut vars = cleartext_env();
-        vars.retain(|(k, _)| *k != "RECALL_DB_REQUEST_TIMEOUT_SECONDS");
+        vars.retain(|(k, _)| *k != "PROVIDER_MEMORY_REQUEST_TIMEOUT_SECONDS");
         if let Some(value) = bad {
-            vars.push(("RECALL_DB_REQUEST_TIMEOUT_SECONDS", value));
+            vars.push(("PROVIDER_MEMORY_REQUEST_TIMEOUT_SECONDS", value));
         }
         let line = refusal_without_mounts(&vars);
         assert!(
-            line.contains("RECALL_DB_REQUEST_TIMEOUT_SECONDS"),
+            line.contains("PROVIDER_MEMORY_REQUEST_TIMEOUT_SECONDS"),
             "{bad:?}: the refusal must name the variable: {line}"
         );
         assert!(
-            line.contains("recallDb.requestTimeoutSeconds"),
+            line.contains("providers.memory.requestTimeoutSeconds"),
             "{bad:?}: the refusal must name the chart key: {line}"
         );
     }

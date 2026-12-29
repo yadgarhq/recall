@@ -71,7 +71,7 @@ def lifecycles(stdout: str) -> list:
     return [c.get("lifecycle") for c in pod_spec(stdout)["containers"]]
 
 DIGIT_OK = []
-PORT = 'recallDb.port'
+PORT = 'rank.port'
 
 
 @pytest.mark.parametrize("flag", ["--set-string", "--set"])

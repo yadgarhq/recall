@@ -1,14 +1,18 @@
-//! Connecting to `recall-db`, this module's twin.
+//! Connecting to recall's upstreams: every registered provider, `rank` and
+//! `tag` (R2). Each is one [`yadgar_dial`] channel, dialled LAZILY (ADR-0532):
+//! an upstream that is not up yet does not stop boot, and a call to it fails
+//! instead.
 //!
 //! Kept separate from [`yadgar_dial`] deliberately: the crate is the generic
 //! channel-balancing mechanism (D23) — it knows about `SocketAddr`s and DNS, and
 //! nothing about which module it is balancing for. This is the thin,
-//! module-specific wiring on top: `recall-db`'s env-configured host, port and
-//! transport, named the way `main.rs` expects.
+//! module-specific wiring on top: each upstream's env-configured host, port and
+//! transport, read under its own variable prefix (`PROVIDER_<N>`, `RANK`,
+//! `TAG`; [`crate::registry`]).
 //!
 //! # TLS
 //!
-//! **NO COMPILED-IN DEFAULT (ADR-0845).** `RECALL_DB_TLS_ENABLED` must be exactly
+//! **NO COMPILED-IN DEFAULT (ADR-0845).** `<PREFIX>_TLS_ENABLED` must be exactly
 //! "1" or "0"; absent, empty or any other value refuses the boot rather than
 //! guessing cleartext. This used to be opt-in — anything but "1" dialled in
 //! cleartext — until ADR-0845 found that an unset variable and a typo both
@@ -36,7 +40,7 @@
 //! NetworkPolicy as EQUAL controls — but only on a hop where both sides hold a
 //! leaf this deployment issued AND verifies. The server side is lifted into
 //! `yadgar-lifecycle`'s `ServerTls` (B-U4, ADR-0846), whose `client_ca_root`
-//! verifies a caller's certificate. `recall-db` verifies the one this module
+//! verifies a caller's certificate. An upstream verifies the one this module
 //! presents once its own B-U5 adoption lands AND its `tls.clientAuth` is
 //! `required` (`off` checks nothing; `optional` accepts a caller presenting
 //! none). Until then the NetworkPolicy is the only ENFORCED control on this
@@ -77,15 +81,9 @@ use std::time::Duration;
 
 use tonic::transport::Channel;
 
-use yadgar_dial::{BalanceError, RequestTimeoutError, TlsOptions};
+use yadgar_dial::{BalanceError, TlsOptions};
 
-/// The environment variables one upstream's transport is configured from.
-///
-/// Built from a PREFIX rather than written out five times, so the naming stays
-/// mechanical: `<PREFIX>_TLS_ENABLED`, `<PREFIX>_TLS_CA_FILE`, `<PREFIX>_TLS_DOMAIN`,
-/// `<PREFIX>_TLS_CLIENT_CERT_FILE` and `<PREFIX>_TLS_CLIENT_KEY_FILE`. This service has one upstream, `RECALL_DB`; the gateway
-/// has two, and uses the identical shape for both.
-pub const RECALL_DB: &str = "RECALL_DB";
+use crate::registry::{Registry, UpstreamConfig};
 
 /// What a deployment got wrong about the transport, before anything is dialled.
 #[derive(Debug, thiserror::Error)]
@@ -95,9 +93,10 @@ pub enum TlsConfigError {
          compiled-in default, so this service cannot guess whether to dial over TLS: leaving \
          it unset or empty is refused exactly like any other value outside the two it accepts. \
          Write \"1\" to dial over TLS or \"0\" to dial in cleartext. The chart renders this \
-         from `recallDb.tls.enabled`."
+         from the `tls.enabled` of this upstream's block (`providers.<name>.tls`, `rank.tls` \
+         or `tag.tls`)."
     )]
-    EnabledNotBoolean(&'static str, String),
+    EnabledNotBoolean(String, String),
 
     #[error(
         "{0}_TLS_ENABLED is set but {0}_TLS_CA_FILE names no CA bundle. TLS was asked \
@@ -106,7 +105,7 @@ pub enum TlsConfigError {
          supported way to run without one. Point {0}_TLS_CA_FILE at the PEM bundle \
          holding the authority that signed the upstream's certificate."
     )]
-    NoCaFile(&'static str),
+    NoCaFile(String),
 
     #[error(
         "{0}_TLS_CLIENT_CERT_FILE names a client certificate but {0}_TLS_CLIENT_KEY_FILE \
@@ -116,7 +115,7 @@ pub enum TlsConfigError {
          is the default. Point {0}_TLS_CLIENT_KEY_FILE at the private key belonging to \
          that certificate."
     )]
-    ClientCertificateWithoutKey(&'static str),
+    ClientCertificateWithoutKey(String),
 
     #[error(
         "{0}_TLS_CLIENT_KEY_FILE names a private key but {0}_TLS_CLIENT_CERT_FILE names no \
@@ -125,7 +124,7 @@ pub enum TlsConfigError {
          dialling without one is what leaving BOTH unset means, and it is the default. \
          Point {0}_TLS_CLIENT_CERT_FILE at the certificate that key belongs to."
     )]
-    ClientKeyWithoutCertificate(&'static str),
+    ClientKeyWithoutCertificate(String),
 }
 
 /// Server TLS for one upstream: a CA bundle on disk, and optionally the name to
@@ -183,7 +182,7 @@ impl UpstreamTls {
     /// `Ok(None)` is the explicit-cleartext answer: `{prefix}_TLS_ENABLED` is
     /// "0". There is no unconfigured answer any more (ADR-0845) — absent or
     /// anything else refuses.
-    pub fn from_env(prefix: &'static str) -> Result<Option<Self>, TlsConfigError> {
+    pub fn from_env(prefix: &str) -> Result<Option<Self>, TlsConfigError> {
         Self::from_lookup(prefix, |key| std::env::var(key).ok())
     }
 
@@ -195,7 +194,7 @@ impl UpstreamTls {
     /// could not be tested at all without this. Copied in shape from the
     /// gateway's `Attestation::from_lookup`, which exists for the same reason.
     pub fn from_lookup(
-        prefix: &'static str,
+        prefix: &str,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Option<Self>, TlsConfigError> {
         let get = |suffix: &str| {
@@ -241,7 +240,7 @@ impl UpstreamTls {
             Some("1") => {}
             other => {
                 return Err(TlsConfigError::EnabledNotBoolean(
-                    prefix,
+                    prefix.to_string(),
                     describe_enabled(other),
                 ))
             }
@@ -257,12 +256,22 @@ impl UpstreamTls {
                 certificate: PathBuf::from(certificate),
                 key: PathBuf::from(key),
             }),
-            (Some(_), None) => return Err(TlsConfigError::ClientCertificateWithoutKey(prefix)),
-            (None, Some(_)) => return Err(TlsConfigError::ClientKeyWithoutCertificate(prefix)),
+            (Some(_), None) => {
+                return Err(TlsConfigError::ClientCertificateWithoutKey(
+                    prefix.to_string(),
+                ))
+            }
+            (None, Some(_)) => {
+                return Err(TlsConfigError::ClientKeyWithoutCertificate(
+                    prefix.to_string(),
+                ))
+            }
         };
 
         Ok(Some(Self {
-            ca_file: PathBuf::from(get("TLS_CA_FILE").ok_or(TlsConfigError::NoCaFile(prefix))?),
+            ca_file: PathBuf::from(
+                get("TLS_CA_FILE").ok_or_else(|| TlsConfigError::NoCaFile(prefix.to_string()))?,
+            ),
             domain: get("TLS_DOMAIN"),
             client,
         }))
@@ -314,9 +323,9 @@ impl UpstreamTls {
     }
 }
 
-/// Connect to `recall-db` and return a load-balanced [`Channel`].
+/// Connect to one upstream and return a load-balanced [`Channel`].
 ///
-/// `recall-db`'s Service is headless (D23), so this goes through `yadgar_dial` —
+/// Every upstream's Service is headless (D23), so this goes through `yadgar_dial` —
 /// one long-lived HTTP/2 connection per pod, re-resolved every 5s — rather than
 /// a plain single-endpoint `Endpoint::connect`.
 ///
@@ -338,30 +347,80 @@ pub async fn connect(
     }
 }
 
-/// The environment variable that bounds how long one request to `recall-db` may wait
-/// for a peer that is connected and never replies (ADR-0925 Q-C1).
-pub const REQUEST_TIMEOUT: &str = "RECALL_DB_REQUEST_TIMEOUT_SECONDS";
-
-/// The chart key that renders [`REQUEST_TIMEOUT`]. Named, not derived, for the
-/// reason [`CHART_KEY`] is.
-pub const REQUEST_TIMEOUT_CHART_KEY: &str = "recallDb.requestTimeoutSeconds";
-
-/// The request timeout for the `recall-db` hop, read through `lookup`.
-///
-/// **NO COMPILED-IN DEFAULT (ADR-0569, ADR-0925 Q-C1).** `yadgar_dial` refuses
-/// an unset or empty value, a non-integer, and anything outside
-/// [`yadgar_dial::min_request_timeout`]..=[`yadgar_dial::max_request_timeout`],
-/// each refusal naming [`REQUEST_TIMEOUT`] and [`REQUEST_TIMEOUT_CHART_KEY`].
-/// The chart's default of 30 lives in `chart/values.yaml`, not here.
-pub fn request_timeout_from_lookup(
-    lookup: impl Fn(&str) -> Option<String>,
-) -> Result<Duration, RequestTimeoutError> {
-    yadgar_dial::request_timeout_from_lookup(lookup, REQUEST_TIMEOUT, REQUEST_TIMEOUT_CHART_KEY)
+/// One upstream's channel, under the prefix its variables were read from.
+#[derive(Clone, Debug)]
+pub struct Dialled {
+    prefix: String,
+    channel: Channel,
 }
 
-/// [`request_timeout_from_lookup`] over the process environment.
-pub fn request_timeout_from_env() -> Result<Duration, RequestTimeoutError> {
-    request_timeout_from_lookup(|key| std::env::var(key).ok())
+impl Dialled {
+    /// The variable prefix (`PROVIDER_MEMORY`, `RANK`, `TAG`).
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// The balanced channel. R3 builds its clients on it.
+    pub fn channel(&self) -> &Channel {
+        &self.channel
+    }
+}
+
+/// Every channel recall holds: one per provider in registration order, then
+/// `rank` and `tag`.
+#[derive(Clone, Debug)]
+pub struct Upstreams {
+    providers: Vec<(String, Dialled)>,
+    rank: Dialled,
+    tag: Dialled,
+}
+
+impl Upstreams {
+    /// The providers by name, in registration order (`RECALL_PROVIDERS`).
+    pub fn providers(&self) -> &[(String, Dialled)] {
+        &self.providers
+    }
+
+    /// The channel to `rank`.
+    pub fn rank(&self) -> &Dialled {
+        &self.rank
+    }
+
+    /// The channel to `tag` (ADR-1799).
+    pub fn tag(&self) -> &Dialled {
+        &self.tag
+    }
+}
+
+/// Dial one configured upstream. LAZY (ADR-0532): a host where nothing
+/// listens, or a name with no ready endpoint, still returns a channel.
+pub async fn dial(upstream: &UpstreamConfig) -> Result<Dialled, BalanceError> {
+    let channel = connect(
+        &upstream.host,
+        upstream.port,
+        upstream.tls.as_ref(),
+        upstream.request_timeout,
+    )
+    .await?;
+    Ok(Dialled {
+        prefix: upstream.prefix.clone(),
+        channel,
+    })
+}
+
+/// Dial every upstream the registry names. The only errors are a transport
+/// that cannot be built (an unusable CA bundle, a bad verification domain);
+/// an upstream that is merely absent is not one of them.
+pub async fn connect_all(registry: &Registry) -> Result<Upstreams, BalanceError> {
+    let mut providers = Vec::with_capacity(registry.providers.len());
+    for provider in &registry.providers {
+        providers.push((provider.name.clone(), dial(&provider.upstream).await?));
+    }
+    Ok(Upstreams {
+        providers,
+        rank: dial(&registry.rank).await?,
+        tag: dial(&registry.tag).await?,
+    })
 }
 
 #[cfg(test)]

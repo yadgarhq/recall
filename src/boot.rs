@@ -17,10 +17,11 @@
 
 use std::net::SocketAddr;
 
-use tonic::transport::{Channel, Server};
+use tonic::transport::Server;
 use yadgar_lifecycle::{drain_within, shutdown, Drain, DRAIN_BUDGET};
 use yadgar_recall::rotate::{self, Inputs, Schedule};
 use yadgar_recall::serve::{ClientAuth, ServerTls};
+use yadgar_recall::upstream::Upstreams;
 
 use crate::{env_required, refusal};
 
@@ -43,7 +44,21 @@ pub fn install_logging() {
         .init();
 }
 
-/// EVERYTHING AFTER THE UPSTREAM CHANNEL EXISTS: the metrics exporter, the
+/// BOUND BEFORE THE LINE IS LOGGED, so "recall listening" is true when a reader
+/// sees it: a client (or a test) that connects the moment it reads the line
+/// must not be refused. The server task only ACCEPTS on this listener. A bind
+/// failure (the address held by another process) is named here, with the
+/// wording the server's own error used to carry. The same fix as write#14.
+async fn bind(addr: SocketAddr) -> Result<tokio::net::TcpListener, String> {
+    tokio::net::TcpListener::bind(addr).await.map_err(|e| {
+        format!(
+            "the gRPC server on LISTEN={addr} stopped with an error: {}",
+            refusal(&e)
+        )
+    })
+}
+
+/// EVERYTHING AFTER THE UPSTREAM CHANNELS EXIST: the metrics exporter, the
 /// listener, and the bounded drain.
 ///
 /// One helper rather than several, because this is one stretch of a sequence
@@ -59,7 +74,7 @@ pub fn install_logging() {
 pub async fn serve_until_drained(
     mut server: Server,
     tls: Option<ServerTls>,
-    channel: Channel,
+    upstreams: Upstreams,
     watch_inputs: Inputs,
     schedule: Schedule,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -67,7 +82,7 @@ pub async fn serve_until_drained(
     // installs one picks the backend for every service linking it. A failure here
     // is logged and ignored: a service that cannot export metrics should still
     // serve traffic, which is D67's rule applied to the metrics path too.
-    // Named on the way out, for the reason given on RECALL_DB_PORT above.
+    // NAMED on the way out: a bare `?` would print the parse error alone.
     let metrics_addr: SocketAddr = env_required("METRICS_LISTEN")?
         .parse()
         .map_err(|e| format!("METRICS_LISTEN is not a host:port address: {e}"))?;
@@ -79,7 +94,7 @@ pub async fn serve_until_drained(
     // recorder is a value nobody ever sees.
     watch_inputs.export_not_after();
 
-    // Named on the way out, for the reason given on RECALL_DB_PORT above.
+    // Named on the way out, for the same reason.
     let addr: SocketAddr = env_required("LISTEN")?
         .parse()
         .map_err(|e| format!("LISTEN is not a host:port address: {e}"))?;
@@ -92,6 +107,8 @@ pub async fn serve_until_drained(
     let signals = shutdown().map_err(|e| {
         format!("the SIGTERM and SIGINT handlers could not be installed: {e}. Refusing to start: a server that cannot hear SIGTERM cannot drain, and Kubernetes ends every pod with one")
     })?;
+
+    let listener = bind(addr).await?;
 
     tracing::info!(
         %addr,
@@ -109,17 +126,18 @@ pub async fn serve_until_drained(
     // and a budget's clock must start when shutdown is REQUESTED. A `timeout`
     // around the serving future itself would bound the server's whole life
     // instead, and end the process one budget after boot, on every boot.
-    // THE MODULE'S SERVICES GO HERE. The recall serves no RPC: it has no
-    // proto yet. Add each generated server to `routes` (for example
-    // `routes.add_service(FooServiceServer::new(Foo::new(channel)))`) and hand
-    // it `channel`, the balanced channel to the `-db` twin. Until then the
-    // channel is held for the life of the server and dropped after the drain.
-    let routes = tonic::service::Routes::default();
+    // `RecallService` (UNIMPLEMENTED until R3) and `grpc.health.v1`, which
+    // answers SERVING for recall whether or not any upstream is up (ADR-0532).
+    // The service holds the channels for the life of the server.
+    let routes = yadgar_recall::service::routes(upstreams).await;
 
     let (ask_to_stop, stop_requested) = tokio::sync::oneshot::channel();
-    let serving = tokio::spawn(server.add_routes(routes).serve_with_shutdown(addr, async {
-        let _ = stop_requested.await;
-    }));
+    let serving = tokio::spawn(server.add_routes(routes).serve_with_incoming_shutdown(
+        tokio_stream::wrappers::TcpListenerStream::new(listener),
+        async {
+            let _ = stop_requested.await;
+        },
+    ));
     let stop = async {
         tokio::select! {
             () = signals => {}
@@ -127,7 +145,7 @@ pub async fn serve_until_drained(
         }
     };
     match drain_within(serving, ask_to_stop, stop, DRAIN_BUDGET).await {
-        // NAMED, not a bare `?` (ledger 1333). `serve_with_shutdown`'s error
+        // NAMED, not a bare `?` (ledger 1333). `serve_with_incoming_shutdown`'s error
         // is `tonic::transport::Error`, whose entire `Display` is the two
         // words "transport error" — the bind collision or listener failure
         // underneath it sits one `source()` hop down, reachable only by the
@@ -148,6 +166,5 @@ pub async fn serve_until_drained(
         ),
     }
 
-    drop(channel);
     Ok(())
 }

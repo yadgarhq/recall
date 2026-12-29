@@ -68,21 +68,32 @@ exec "$2""#;
 /// deployment, with loopback addresses.
 ///
 /// Port 0 on both listeners, because the cases in a target run in parallel.
-/// `RECALL_DB_HOST` is an address rather than a name, so no case depends on DNS:
-/// the dial is lazy (ADR-0532), so nothing needs to answer on it. Both
-/// `*_TLS_ENABLED` are stated as `"0"` rather than left absent.
+/// Every upstream host is an address rather than a name, so no case depends on
+/// DNS: the dials are lazy (ADR-0532), so nothing needs to answer on them. Every
+/// `*_TLS_ENABLED` is stated as `"0"` rather than left absent.
 pub fn cleartext_env() -> Vec<(&'static str, &'static str)> {
     vec![
-        ("RECALL_DB_HOST", "127.0.0.1"),
-        ("RECALL_DB_PORT", "50051"),
+        ("RECALL_PROVIDERS", "memory"),
+        ("PROVIDER_MEMORY_HOST", "127.0.0.1"),
+        ("PROVIDER_MEMORY_PORT", "50052"),
+        ("PROVIDER_MEMORY_REQUEST_TIMEOUT_SECONDS", "15"),
+        ("PROVIDER_MEMORY_TLS_ENABLED", "0"),
+        ("RANK_HOST", "127.0.0.1"),
+        ("RANK_PORT", "50052"),
+        ("RANK_REQUEST_TIMEOUT_SECONDS", "15"),
+        ("RANK_TLS_ENABLED", "0"),
+        ("TAG_HOST", "127.0.0.1"),
+        ("TAG_PORT", "50052"),
+        ("TAG_REQUEST_TIMEOUT_SECONDS", "15"),
+        ("TAG_TLS_ENABLED", "0"),
+        ("RECALL_PROVIDER_LIMIT", "50"),
+        ("RECALL_RANK_RESERVE_MILLISECONDS", "6570"),
         ("LISTEN", "127.0.0.1:0"),
         ("METRICS_LISTEN", "127.0.0.1:0"),
         ("LISTEN_TLS_ENABLED", "0"),
         // REQUIRED with no default (ADR-0854, B-U5), at `off` exactly as
         // `chart/ci/values.yaml` states it.
         ("LISTEN_TLS_CLIENT_AUTH", "off"),
-        ("RECALL_DB_TLS_ENABLED", "0"),
-        ("RECALL_DB_REQUEST_TIMEOUT_SECONDS", "14"),
         // THE LISTENER'S PROTOCOL LIMITS (ADR-1006): required, no compiled-in
         // default, at the `server.limits` defaults `chart/values.yaml` ships.
         // Without them every case here would be a refused boot.

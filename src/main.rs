@@ -1,40 +1,22 @@
-//! Wiring, and one decision worth naming: this service does NOT wait for
-//! `recall-db` to be reachable before reporting ready.
+//! Wiring, and one decision worth naming: this service does NOT wait for its
+//! providers, `rank` or `tag` to be reachable before reporting ready.
 //!
-//! **THAT SENTENCE WAS FALSE UNTIL `dial` v0.2.0, and the pin move is what made
-//! it true.** The twin's own boot is gated — probe, migrate, then listen (D69) —
-//! so a `-db` that is not ready has no DNS endpoint behind the headless Service;
-//! `yadgar_dial::connect` returned `BalanceError::Dns` for that — CoreDNS
-//! answers NXDOMAIN for a headless Service with no ready endpoint, and
-//! `connect_with` propagated the resolver's error before it ever reached the
-//! empty-answer branch — and the `?` on the dial below turned it into a failed
-//! boot. So the cascading outage this
-//! paragraph exists to reject is exactly what a `recall-db` that had not finished
-//! migrating produced. ADR-0532 made the boot dial lazy: the name is seeded into
-//! the balancer and dialled until an address answers, `connect` returns a
-//! channel, and the failure moves to the request — which is what the rest of
-//! this paragraph always assumed. Blocking this service's startup on the twin
-//! would turn one module's slow migration into a cascading outage across
-//! everything that depends on it, and under D68 a pod stuck in startup is one
-//! the autoscaler cannot help. Failing a request with UNAVAILABLE is
-//! recoverable; refusing to start is not.
+//! **THE DIALS ARE LAZY (ADR-0532).** Each upstream's name is seeded into the
+//! balancer and dialled until an address answers; `connect` returns a channel
+//! at once, and the failure moves to the request. Blocking this service's
+//! startup on an upstream would turn one module's slow boot into a cascading
+//! outage, and under D68 a pod stuck in startup is one the autoscaler cannot
+//! help. R3 answers a call whose providers are all down with UNAVAILABLE and
+//! a call whose `rank` is down with `reranked = false` (ADR-1662); before R3,
+//! `Recall` answers UNIMPLEMENTED and the health service answers SERVING.
 //!
 //! **WHAT IT COSTS, stated rather than left to be found.** The readiness probe
 //! is a `tcpSocket` on the gRPC port, so this pod reports Ready as soon as it is
-//! listening. With `recall-db` absent that is a pod that is Ready and answers
-//! UNAVAILABLE to EVERY RPC it serves, because this service is a facade over its
-//! twin and holds no state of its own. That is a larger share of the surface
-//! than the gateway loses when one of its two upstreams goes, and it is said
-//! here rather than smoothed over: the ruling above is still the right one, and
-//! the cost of it is total. The probe is deliberately NOT changed to
-//! gate on the upstream, and the reason is D69's own scope rather than a
-//! preference. **D69's boot-failure rule is about a capability of an engine the
-//! module OWNS** — it is why the sequence it names is probe, migrate, then
-//! listen, and why the twin is where that sequence lives. This service owns no
-//! engine and has nothing to migrate, so the only thing it COULD gate on is an
-//! RPC asking the twin whether the twin is up. That is inference by proxy, which
-//! D69's first rule refuses by name, and a readiness built on it is the cascade
-//! this paragraph rejects, moved one layer up.
+//! listening, whether or not any provider is up. The probe is deliberately NOT
+//! changed to gate on an upstream: D69's boot-failure rule is about a
+//! capability of an engine the module OWNS, and recall owns none. A readiness
+//! built on asking a provider whether it is up is inference by proxy, which
+//! D69's first rule refuses by name.
 //!
 //! **The discriminator that generalises is whether a RESTART could change the
 //! outcome.** A CA bundle that is unreadable, a client certificate that is not
@@ -58,9 +40,10 @@
 //! Dialling or listening in cleartext instead is the silent downgrade this whole
 //! change exists to remove, so there is no path here that does it.
 
+use yadgar_recall::registry::Registry;
 use yadgar_recall::rotate;
 use yadgar_recall::serve;
-use yadgar_recall::upstream::{self, UpstreamTls, RECALL_DB};
+use yadgar_recall::upstream;
 
 /// Boot steps that would not fit here: see the module's own note on why a
 /// binary-only module rather than more of this file.
@@ -98,7 +81,7 @@ fn env_required(key: &str) -> Result<String, String> {
     }
 }
 
-/// The `recall-db` boot refusal — and the listener's — flattened through the
+/// An upstream's boot refusal — and the listener's — flattened through the
 /// estate's one error-chain walker (ledger 733, ledger 740, ADR-0591) instead
 /// of a second copy.
 ///
@@ -182,91 +165,48 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let limits = serve::limits_from_env().map_err(|e| refusal(&e))?;
     let server = serve::builder(tls.as_ref(), &limits).map_err(|e| refusal(&e))?;
 
-    // The HEADLESS Service name (D23). Resolving it yields every ready pod
-    // address rather than one virtual IP.
-    let db_host = env_required("RECALL_DB_HOST")?;
-    // NAMED on the way out. A bare `?` here would print the parse error alone —
-    // `invalid digit found in string`, and for the two addresses in `boot`
-    // `invalid socket address syntax` — which tells an operator neither which
-    // variable was wrong nor what it held. (While `main` returned `Result` it
-    // was worse: Debug printed `ParseIntError { kind: InvalidDigit }` and
-    // `AddrParseError(())`.)
-    let db_port: u16 = env_required("RECALL_DB_PORT")?
-        .parse()
-        .map_err(|e| format!("RECALL_DB_PORT is not a port number: {e}"))?;
-
-    // REQUIRED, NO DEFAULT (ADR-0845). `RECALL_DB_TLS_ENABLED` is exactly "1"
-    // (TLS) or "0" (cleartext); absent or anything else refuses the boot. Every
-    // server in the estate serves TLS (ledger 1294), so "0" is the explicit
-    // reverted state, not a fallback: it can be flipped back on its own, and it
-    // logs a warning if a CA bundle is still configured.
-    //
-    // `.to_string()` on the way out. It dates from when `main` returned
-    // `Result` and Rust printed a bare `?` here with Debug, as
-    // `NoCaFile("RECALL_DB")`. `main` prints Display now, so the conversion no
-    // longer changes what the operator reads; it stays as the sentence it
-    // always produced.
-    let db_tls = UpstreamTls::from_env(RECALL_DB).map_err(|e| e.to_string())?;
-
-    // NO COMPILED-IN DEFAULT (ADR-0569, ADR-0925 Q-C1). Read with the rest of the
-    // configuration, before the dial, so an unset, zero or out-of-range value
-    // refuses the boot naming the variable and `recallDb.requestTimeoutSeconds`.
-    let request_timeout = upstream::request_timeout_from_env().map_err(|e| e.to_string())?;
+    // THE REGISTRY AND EVERY UPSTREAM KNOB (ADR-1660, R2), read in one pass
+    // before anything is dialled: `RECALL_PROVIDERS`, each provider's
+    // `PROVIDER_<N>_*`, `RANK_*`, `TAG_*`, `RECALL_PROVIDER_LIMIT` and
+    // `RECALL_RANK_RESERVE_MILLISECONDS`. Each is required with no compiled-in
+    // default (ADR-0569), and a refusal names the variable. The transports are
+    // part of it: `<PREFIX>_TLS_ENABLED` is exactly "1" or "0" (ADR-0845).
+    let registry = Registry::from_env()?;
 
     // STEP 2A OF THE ROTATION-KNOB CUT-OVER (ADR-0569, ADR-0570). The document
     // `yadgarhq/config` renders into the `shared` ConfigMap, mounted at
     // `/etc/yadgar/config/shared/shared.yaml`. There is no compiled-in default
-    // behind it any more: an absent, empty, or half-written document refuses the
-    // boot and names the file. The chart still sets TLS_ROTATION_POLL_SECS and
-    // TLS_ROTATION_SPLAY_MAX_SECS — this binary no longer reads either, but they
-    // stay so a rollout that lands this chart before this binary's digest still
-    // resolves a schedule on the old one. The runbook is `yadgarhq/deploy`'s
-    // MIGRATION_NOTES.md, steps 2a and 2b — NOT this repository's, which has no
-    // such section.
+    // behind it: an absent, empty, or half-written document refuses the boot
+    // and names the file.
     let config = rotate::Configuration::mounted();
 
     // THE WATCH SET, ASSEMBLED FROM THE RESOLVED CONFIGURATION AND BEFORE THE
-    // DIAL (ADR-0523). The baseline is the bytes each file held when this
-    // process read them, and every entry is hashed as `watch_set` folds it —
-    // deferring the first reading to the watcher's first poll would put the rest
-    // of boot inside a window where a kubelet swap quietly becomes the baseline,
-    // and the real rotation would never be noticed.
-    //
-    // THE MOUNTED DOCUMENT JOINS THE SAME SET, as a third `Material` — an
-    // operator editing `shared.yaml` now restarts this pod exactly as editing a
-    // certificate would.
-    //
-    // ONE CALL, AND THE SAME ONE A TEST MAKES. This used to be two builder calls
-    // forty lines apart in this function, where nothing could reach them: no
-    // test spawned this binary then, so deleting either compiled and passed
-    // everything. The list lives in `rotate::watch_set` now and
-    // `tests/assembly.rs` calls it.
-    let watch_inputs = rotate::watch_set(tls.as_ref(), db_tls.as_ref(), &config);
+    // DIALS (ADR-0523): the listener, every upstream's CA bundle and client
+    // identity, and the mounted document. The baseline is the bytes each file
+    // held when this process read them. `tests/assembly.rs` calls the same
+    // function.
+    let upstream_tls = registry.tls();
+    let watch_inputs = rotate::watch_set(tls.as_ref(), &upstream_tls, &config);
 
     // READ FROM THE SAME DOCUMENT THE WATCH SET JUST JOINED, whether or not any
-    // TLS is configured. A value the document names and this binary cannot use
-    // is a mistake to refuse, not one to paper over with a default nobody
-    // chose — and refusing it here means it is refused on a cleartext
-    // deployment too, which is where it would otherwise sit unnoticed until the
-    // cut-over.
+    // TLS is configured.
     let schedule = config.schedule().map_err(|e| e.to_string())?;
-    let channel = upstream::connect(&db_host, db_port, db_tls.as_ref(), request_timeout)
+
+    // LAZY DIALS (ADR-0532). A provider, rank or tag that is not up does not
+    // stop boot; a call to it fails instead. Only a transport that cannot be
+    // BUILT refuses here, through `refusal` for the reason given on it.
+    let upstreams = upstream::connect_all(&registry)
         .await
-        // `refusal` rather than `to_string()` (ledger 733, ledger 740): see its
-        // own doc comment for why this is the one site in this file that takes
-        // the chain walk. `BalanceError`'s other messages are already complete
-        // paragraphs explaining that an empty bundle trusts nobody and that a
-        // missing one is not a reason to connect in cleartext — `Tls` is not
-        // one of them.
         .map_err(|e| refusal(&e))?;
     tracing::info!(
+        providers = %registry.names().join(","),
+        provider_limit = registry.provider_limit,
+        rank_reserve_ms = registry.rank_reserve.as_millis() as u64,
         reresolve_secs = yadgar_dial::reresolve_interval().as_secs(),
-        tls = db_tls.is_some(),
-        request_timeout_secs = request_timeout.as_secs(),
-        "connected to recall-db"
+        "dialled the providers, rank and tag"
     );
 
-    boot::serve_until_drained(server, tls, channel, watch_inputs, schedule).await
+    boot::serve_until_drained(server, tls, upstreams, watch_inputs, schedule).await
 }
 
 #[cfg(test)]
@@ -349,8 +289,8 @@ mod tests {
         let tls = upstream_tls(ca.path(), "not a server name");
 
         let error = yadgar_recall::upstream::connect(
-            "recall-db",
-            50051,
+            "memory",
+            50052,
             Some(&tls),
             std::time::Duration::from_secs(30),
         )
@@ -371,28 +311,25 @@ mod tests {
     }
 
     /// `UpstreamTls` assembled the way a DEPLOYMENT assembles it — through
-    /// `from_lookup` over the `RECALL_DB_TLS_*` names — rather than by hand, so
+    /// `from_lookup` over the `PROVIDER_MEMORY_TLS_*` names — rather than by hand, so
     /// the test cannot configure a shape `main` could never produce.
     fn upstream_tls(
         ca_file: &std::path::Path,
         domain: &str,
     ) -> yadgar_recall::upstream::UpstreamTls {
         let vars = [
-            ("RECALL_DB_TLS_ENABLED".to_string(), "1".to_string()),
+            ("PROVIDER_MEMORY_TLS_ENABLED".to_string(), "1".to_string()),
             (
-                "RECALL_DB_TLS_CA_FILE".to_string(),
+                "PROVIDER_MEMORY_TLS_CA_FILE".to_string(),
                 ca_file.display().to_string(),
             ),
-            ("RECALL_DB_TLS_DOMAIN".to_string(), domain.to_string()),
+            ("PROVIDER_MEMORY_TLS_DOMAIN".to_string(), domain.to_string()),
         ];
-        yadgar_recall::upstream::UpstreamTls::from_lookup(
-            yadgar_recall::upstream::RECALL_DB,
-            |key| {
-                vars.iter()
-                    .find(|(k, _)| k == key)
-                    .map(|(_, v)| v.to_string())
-            },
-        )
+        yadgar_recall::upstream::UpstreamTls::from_lookup("PROVIDER_MEMORY", |key| {
+            vars.iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.to_string())
+        })
         .expect("a flag, a bundle and a domain are a valid configuration")
         .expect("the flag is set, so TLS is on")
     }
