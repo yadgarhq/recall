@@ -4,8 +4,11 @@
 #
 # recall serves yadgar/recall/v1 (RecallService) and dials yadgar/recall/v1's
 # RetrievalProviderService on each provider, yadgar/rank/v1 on rank and
-# yadgar/tag/v1 on tag (R2). recall.proto imports yadgar/tag/v1, and `buf
-# export` brings an imported package along, so tag/v1 needs no line here.
+# yadgar/tagapi/v1's TagService on tag (R3: ExpandTags and BatchGetTags,
+# ADR-1799). recall.proto and tagapi.proto import yadgar/tag/v1; it is named
+# here as well, because recall reads its messages directly.
 yadgar/common/v1
 yadgar/recall/v1
 yadgar/rank/v1
+yadgar/tag/v1
+yadgar/tagapi/v1

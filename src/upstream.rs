@@ -352,6 +352,7 @@ pub async fn connect(
 pub struct Dialled {
     prefix: String,
     channel: Channel,
+    request_timeout: Duration,
 }
 
 impl Dialled {
@@ -364,15 +365,23 @@ impl Dialled {
     pub fn channel(&self) -> &Channel {
         &self.channel
     }
+
+    /// The ceiling on one call to this upstream (`<PREFIX>_REQUEST_TIMEOUT_SECONDS`):
+    /// the `ceiling` every inner call passes to `yadgar_dial::Deadline`.
+    pub fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
 }
 
 /// Every channel recall holds: one per provider in registration order, then
-/// `rank` and `tag`.
+/// `rank` and `tag`, with the two registry bounds a call reads (R3).
 #[derive(Clone, Debug)]
 pub struct Upstreams {
     providers: Vec<(String, Dialled)>,
     rank: Dialled,
     tag: Dialled,
+    provider_limit: u32,
+    rank_reserve: Duration,
 }
 
 impl Upstreams {
@@ -390,6 +399,17 @@ impl Upstreams {
     pub fn tag(&self) -> &Dialled {
         &self.tag
     }
+
+    /// The per-provider candidate cap (`RECALL_PROVIDER_LIMIT`).
+    pub fn provider_limit(&self) -> u32 {
+        self.provider_limit
+    }
+
+    /// The time kept back from the fan-out for `rank`
+    /// (`RECALL_RANK_RESERVE_MILLISECONDS`, ADR-1663).
+    pub fn rank_reserve(&self) -> Duration {
+        self.rank_reserve
+    }
 }
 
 /// Dial one configured upstream. LAZY (ADR-0532): a host where nothing
@@ -405,6 +425,7 @@ pub async fn dial(upstream: &UpstreamConfig) -> Result<Dialled, BalanceError> {
     Ok(Dialled {
         prefix: upstream.prefix.clone(),
         channel,
+        request_timeout: upstream.request_timeout,
     })
 }
 
@@ -420,6 +441,8 @@ pub async fn connect_all(registry: &Registry) -> Result<Upstreams, BalanceError>
         providers,
         rank: dial(&registry.rank).await?,
         tag: dial(&registry.tag).await?,
+        provider_limit: registry.provider_limit,
+        rank_reserve: registry.rank_reserve,
     })
 }
 
