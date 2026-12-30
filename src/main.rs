@@ -7,8 +7,8 @@
 //! startup on an upstream would turn one module's slow boot into a cascading
 //! outage, and under D68 a pod stuck in startup is one the autoscaler cannot
 //! help. R3 answers a call whose providers are all down with UNAVAILABLE and
-//! a call whose `rank` is down with `reranked = false` (ADR-1662); before R3,
-//! `Recall` answers UNIMPLEMENTED and the health service answers SERVING.
+//! a call whose `rank` is down with `reranked = false` (ADR-1662). The health
+//! service answers SERVING in both cases.
 //!
 //! **WHAT IT COSTS, stated rather than left to be found.** The readiness probe
 //! is a `tcpSocket` on the gRPC port, so this pod reports Ready as soon as it is
