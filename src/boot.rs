@@ -126,7 +126,7 @@ pub async fn serve_until_drained(
     // and a budget's clock must start when shutdown is REQUESTED. A `timeout`
     // around the serving future itself would bound the server's whole life
     // instead, and end the process one budget after boot, on every boot.
-    // `RecallService` (UNIMPLEMENTED until R3) and `grpc.health.v1`, which
+    // `RecallService` (served since R3) and `grpc.health.v1`, which
     // answers SERVING for recall whether or not any upstream is up (ADR-0532).
     // The service holds the channels for the life of the server.
     let routes = yadgar_recall::service::routes(upstreams).await;
