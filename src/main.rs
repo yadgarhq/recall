@@ -190,7 +190,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // READ FROM THE SAME DOCUMENT THE WATCH SET JUST JOINED, whether or not any
     // TLS is configured.
-    let schedule = config.schedule().map_err(|e| e.to_string())?;
+    let schedule = config.schedule().map_err(|e| refusal(&e))?;
 
     // LAZY DIALS (ADR-0532). A provider, rank or tag that is not up does not
     // stop boot; a call to it fails instead. Only a transport that cannot be
