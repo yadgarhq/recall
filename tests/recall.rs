@@ -326,6 +326,22 @@ async fn a_bad_query_or_no_scope_is_refused_before_any_call() {
     w.client.recall(ask(&"q".repeat(4_096), 10)).await.unwrap();
 }
 
+/// A negative `limit` is refused before any call, naming the field, as memory
+/// SearchMemories and wiki SearchWikiPages refuse theirs (yaadgaar #1522).
+#[tokio::test]
+async fn a_negative_limit_is_refused_before_any_call() {
+    let mut w = world(RESERVE_MS).await;
+    for limit in [-1, i32::MIN] {
+        let mut req = ask("borrow", limit);
+        req.require_tags = vec!["rust".into()];
+        let error = w.client.recall(req).await.unwrap_err();
+        assert_eq!(error.code(), Code::InvalidArgument, "{error:?}");
+        assert!(error.message().contains("limit"), "{error:?}");
+    }
+    assert_eq!(w.memory.probe.calls() + w.wiki.probe.calls(), 0);
+    assert_eq!(w.rank.probe.calls() + w.tag.expand.calls(), 0);
+}
+
 /// A sink that keeps every record line, for the thread that installs it.
 #[derive(Default)]
 struct Lines(Mutex<Vec<String>>);
