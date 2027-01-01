@@ -78,6 +78,7 @@ pub fn cleartext_env() -> Vec<(&'static str, &'static str)> {
         ("PROVIDER_MEMORY_PORT", "50052"),
         ("PROVIDER_MEMORY_REQUEST_TIMEOUT_SECONDS", "15"),
         ("PROVIDER_MEMORY_TLS_ENABLED", "0"),
+        ("PROVIDER_MEMORY_WANTS_EMBEDDING", "0"),
         ("RANK_HOST", "127.0.0.1"),
         ("RANK_PORT", "50052"),
         ("RANK_REQUEST_TIMEOUT_SECONDS", "15"),

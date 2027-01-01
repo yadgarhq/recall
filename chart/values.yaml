@@ -52,6 +52,14 @@ providers:
     # gateway's 16 for its hop to recall, and above memory's 14 to memory-db
     # (plan F13): the timeout chain shrinks inward.
     requestTimeoutSeconds: 15
+    # WHETHER THIS PROVIDER GETS THE QUERY VECTOR (R4, ADR-1660, ADR-1664),
+    # rendered as `PROVIDER_<N>_WANTS_EMBEDDING`. `true` makes recall call
+    # `embed` once per query this provider is asked for, and send it the vector
+    # and its checkpoint digest; `false` keeps it lexical and `embed` uncalled.
+    # The schema makes the key `required`. `false` until the parent chart
+    # deploys `embed` (yaadgaar 1409): a provider that wants a vector makes
+    # recall dial `embed`, and the `embed` block below must then be complete.
+    wantsEmbedding: false
     # The TRANSPORT to this upstream (ADR-0845). `enabled` ships no default:
     # each deployment states whether this hop uses TLS, and the schema makes it
     # `required`. `chart/ci/values.yaml` sets it `true` for offline renders.
@@ -104,6 +112,35 @@ rank:
     # WHO recall SAYS IT IS ON THIS HOP — mutual TLS (ADR-0516). Empty presents
     # no identity; naming a Secret is a separate, revertible lever. The mount
     # is a directory and both files join the rotation watch set (ADR-0523).
+    clientCertSecret: ""
+    # The keys inside that Secret, mounted as `client.crt` and `client.key`.
+    clientCertSecretKey: tls.crt
+    clientKeySecretKey: tls.key
+
+# `embed`, which makes the query vector for the providers that want one (R4,
+# ADR-1664). Rendered as `EMBED_*` ONLY while some `providers.<n>.wantsEmbedding`
+# is true: with none, recall never dials `embed` and reads no `EMBED_*`.
+embed:
+  host: embed
+  port: 50052
+  # The ceiling on one Embed call, 14..=59, default 15: strictly below the
+  # gateway's 16 (plan "Request bounds"). The call also takes at most half of
+  # the fan-out's remaining time (src/fanout.rs `EMBED_SHARE`).
+  requestTimeoutSeconds: 15
+  # The TRANSPORT to this upstream (ADR-0845). `enabled` ships no default. It
+  # is needed only while a provider wants an embedding, so the schema does not
+  # make it `required`; `templates/render-checks.yaml` refuses its absence
+  # then, naming it. `chart/ci/values.yaml` sets it `true` for offline renders.
+  tls:
+    # The Secret holding the authority that signed embed's certificate.
+    caSecret: embed-tls
+    # The key inside that Secret which holds the bundle, mounted as `ca.pem`.
+    caSecretKey: ca.crt
+    # The name the certificate is verified against, when it is NOT `host`.
+    domain: ""
+    # WHO recall SAYS IT IS ON THIS HOP — mutual TLS (ADR-0516). embed verifies
+    # the client chain (its `networkPolicy.clients` admits recall). Empty
+    # presents no identity. The mount joins the rotation watch set (ADR-0523).
     clientCertSecret: ""
     # The keys inside that Secret, mounted as `client.crt` and `client.key`.
     clientCertSecretKey: tls.crt

@@ -120,7 +120,18 @@ UPSTREAM_TLS_SWITCHES = (
     "tag.tls.enabled",
 )
 REQUIRED_NO_DEFAULT = ("tls.enabled", *UPSTREAM_TLS_SWITCHES, "tls.clientAuth")
-BOOLEAN_SWITCHES = ("tls.enabled", *UPSTREAM_TLS_SWITCHES)
+# R4: `embed.tls.enabled` ships no default but is NOT schema-required, because
+# recall reads `EMBED_*` only while a provider wants an embedding;
+# `render-checks.yaml` refuses its absence then. `wantsEmbedding` is required
+# WITH a shipped default (`false`).
+REQUIRED_WITH_DEFAULT_BOOLEAN = ("providers.memory.wantsEmbedding",)
+NO_DEFAULT_OPTIONAL = ("embed.tls.enabled",)
+BOOLEAN_SWITCHES = (
+    "tls.enabled",
+    *UPSTREAM_TLS_SWITCHES,
+    "embed.tls.enabled",
+    *REQUIRED_WITH_DEFAULT_BOOLEAN,
+)
 
 # THE TYPED, BOUNDED, REQUIRED LEAVES THAT DO SHIP A DEFAULT. Each is
 # `type: integer` with a `minimum` and `maximum`, and its parent lists it under
@@ -140,6 +151,7 @@ REQUIRED_BOUNDED_INTEGER = {
     "providers.memory.requestTimeoutSeconds": (14, 59),
     "rank.requestTimeoutSeconds": (14, 59),
     "tag.requestTimeoutSeconds": (14, 59),
+    "embed.requestTimeoutSeconds": (14, 59),
     "providerLimit": (1, 50),
     "rank.reserveMilliseconds": (0, 10000),
     "server.limits.maxConcurrentStreams": (1, 10000),
@@ -281,7 +293,7 @@ def leaf_type_violations(node: dict, prefix: str = "") -> list[str]:
         required_paths = {f"{prefix}.{name}" if prefix else name for name in node["required"]}
         if not required_paths <= set(REQUIRED_NO_DEFAULT) | set(REQUIRED_BOUNDED_INTEGER) | set(
             TYPED_LEAVES
-        ):
+        ) | set(REQUIRED_WITH_DEFAULT_BOOLEAN):
             violations.append("required")
     for key, subschema in (node.get("properties") or {}).items():
         subprefix = f"{prefix}.{key}" if prefix else key
@@ -303,9 +315,9 @@ def test_the_schema_closes_every_block():
 def test_the_schema_declares_exactly_the_keys_values_yaml_and_the_extras_supply():
     # REQUIRED_NO_DEFAULT keys are declared in the schema but deliberately
     # absent from `values.yaml` (ADR-0845) — see that set's own comment.
-    assert declared_key_set(load_schema()) - set(REQUIRED_NO_DEFAULT) == supplied_key_set(
-        load_values()
-    )
+    assert declared_key_set(load_schema()) - set(REQUIRED_NO_DEFAULT) - set(
+        NO_DEFAULT_OPTIONAL
+    ) == supplied_key_set(load_values())
 
 
 def test_the_schema_declares_global_as_a_bare_open_map():
@@ -390,6 +402,23 @@ def test_any_other_provider_block_has_memorys_shape():
     assert providers["patternProperties"] == {
         PROVIDER_NAME_PATTERN: providers["properties"]["memory"]
     }
+
+
+def test_wants_embedding_is_a_required_boolean_shipped_false():
+    """R4: `providers.<n>.wantsEmbedding` is a schema boolean, `required`, and
+    `values.yaml` ships `false` for `memory`. The pattern half is held to the
+    same shape by `test_any_other_provider_block_has_memorys_shape`."""
+    memory = load_schema()["properties"]["providers"]["properties"]["memory"]
+    assert memory["properties"]["wantsEmbedding"] == {"type": "boolean"}
+    assert "wantsEmbedding" in memory["required"]
+    assert load_values()["providers"]["memory"]["wantsEmbedding"] is False
+
+
+def test_embed_tls_enabled_is_typed_but_neither_required_nor_defaulted():
+    embed = load_schema()["properties"]["embed"]
+    assert embed["properties"]["tls"]["properties"]["enabled"] == {"type": "boolean"}
+    assert "required" not in embed["properties"]["tls"]
+    assert "enabled" not in load_values()["embed"]["tls"]
 
 
 def test_the_boolean_switches_are_typed_boolean():

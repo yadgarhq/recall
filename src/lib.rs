@@ -19,7 +19,7 @@ pub mod tags;
 pub mod upstream;
 
 /// The generated `yadgar/common/v1`, `yadgar/tag/v1`, `yadgar/tagapi/v1`,
-/// `yadgar/recall/v1` and `yadgar/rank/v1` code (build.rs). The module tree mirrors the proto
+/// `yadgar/recall/v1`, `yadgar/rank/v1` and `yadgar/embed/v1` code (build.rs). The module tree mirrors the proto
 /// packages, because generated code names its imports by package path.
 pub mod pb {
     pub mod yadgar {
@@ -50,6 +50,12 @@ pub mod pb {
             #[allow(clippy::doc_lazy_continuation)]
             pub mod v1 {
                 tonic::include_proto!("yadgar.rank.v1");
+            }
+        }
+        pub mod embed {
+            #[allow(clippy::doc_lazy_continuation)]
+            pub mod v1 {
+                tonic::include_proto!("yadgar.embed.v1");
             }
         }
     }

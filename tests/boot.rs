@@ -18,12 +18,13 @@ use yadgar_recall::pb::yadgar::recall::v1::recall_service_client::RecallServiceC
 use yadgar_recall::pb::yadgar::recall::v1::RecallRequest;
 
 /// Every variable the registry reads for one provider, `rank` and `tag`.
-const REQUIRED: [&str; 15] = [
+const REQUIRED: [&str; 16] = [
     "RECALL_PROVIDERS",
     "PROVIDER_MEMORY_HOST",
     "PROVIDER_MEMORY_PORT",
     "PROVIDER_MEMORY_REQUEST_TIMEOUT_SECONDS",
     "PROVIDER_MEMORY_TLS_ENABLED",
+    "PROVIDER_MEMORY_WANTS_EMBEDDING",
     "RANK_HOST",
     "RANK_PORT",
     "RANK_REQUEST_TIMEOUT_SECONDS",
@@ -120,6 +121,7 @@ fn five_providers_at_fifty_refuse_naming_both_values_and_ranks_cap_and_four_boot
                 (format!("{p}_PORT"), "50052".to_string()),
                 (format!("{p}_REQUEST_TIMEOUT_SECONDS"), "15".to_string()),
                 (format!("{p}_TLS_ENABLED"), "0".to_string()),
+                (format!("{p}_WANTS_EMBEDDING"), "0".to_string()),
             ]
         })
         .collect();

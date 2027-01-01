@@ -182,7 +182,8 @@ would sit in the values unread, looking registered. Both are refused here,
 naming the provider. The schema owns the list's shape (an array of unique
 names matching `^[a-z][a-z0-9-]{0,31}$`).
 
-Then each upstream — every provider, `rank` and `tag` — gets the same guard
+Then each upstream — every provider, `rank`, `tag`, and `embed` while a
+provider wants an embedding (R4) — gets the same guard
 `tls.enabled` gets above: the block and its `tls` are maps, and `tls.enabled`
 is present and a bool (ADR-0845). `templates/deployment.yaml` renders
 `<PREFIX>_TLS_ENABLED` from it unconditionally.
@@ -215,6 +216,15 @@ document cap: the binary refuses that boot, and the render refuses it first.
 {{- end }}
 {{- $upstreams = append $upstreams (dict "key" "rank" "block" .Values.rank) }}
 {{- $upstreams = append $upstreams (dict "key" "tag" "block" .Values.tag) }}
+{{- $wantsEmbedding := false }}
+{{- range $name := .Values.providerOrder }}
+{{- if eq (index $.Values.providers $name).wantsEmbedding true }}
+{{- $wantsEmbedding = true }}
+{{- end }}
+{{- end }}
+{{- if $wantsEmbedding }}
+{{- $upstreams = append $upstreams (dict "key" "embed" "block" .Values.embed) }}
+{{- end }}
 {{- range $u := $upstreams }}
 {{- if not (kindIs "map" $u.block) }}
 {{- fail (printf "recall: `%s` must be a map and is %s (%s). `host`, `port`, `requestTimeoutSeconds` and `tls` all live under it. Write the block this chart's `values.yaml` declares." $u.key (kindOf $u.block) (toJson $u.block)) }}

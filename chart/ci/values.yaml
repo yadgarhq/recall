@@ -39,6 +39,9 @@ providers:
 rank:
   tls:
     enabled: true
+embed:
+  tls:
+    enabled: true
 tag:
   tls:
     enabled: true

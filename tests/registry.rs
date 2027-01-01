@@ -15,6 +15,7 @@ fn env(providers: &[&str]) -> Vec<(String, String)> {
     for name in providers {
         let prefix = provider_prefix(name);
         vars.extend(upstream(&prefix));
+        vars.push((format!("{prefix}_WANTS_EMBEDDING"), "0".to_string()));
     }
     vars.extend(upstream("RANK"));
     vars.extend(upstream("TAG"));

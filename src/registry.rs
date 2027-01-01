@@ -13,8 +13,13 @@
 //!   `PROVIDER_<N>_HOST`, `_PORT`, `_REQUEST_TIMEOUT_SECONDS` and the TLS set
 //!   (`_TLS_ENABLED`, `_TLS_CA_FILE`, `_TLS_DOMAIN`, `_TLS_CLIENT_CERT_FILE`,
 //!   `_TLS_CLIENT_KEY_FILE`; ADR-0845).
+//! - `PROVIDER_<N>_WANTS_EMBEDDING`, exactly `1` or `0` (R4, ADR-1660): whether
+//!   the provider gets the query vector (ADR-1664).
 //! - `RANK_*` and `TAG_*` in the same shape (`tag` is an upstream for steps 2a
 //!   and 6a, ADR-1799).
+//! - `EMBED_*` in the same shape, read ONLY when at least one provider wants an
+//!   embedding (R4): with none, `recall` never dials `embed`, so it reads no
+//!   `EMBED_*` and nothing needs rendering for it.
 //! - `RECALL_PROVIDER_LIMIT` (1-50) and `RECALL_RANK_RESERVE_MILLISECONDS`
 //!   (0-10000; ADR-1663, default 6570 from R0).
 //!
@@ -71,6 +76,9 @@ pub struct UpstreamConfig {
 pub struct Provider {
     pub name: String,
     pub upstream: UpstreamConfig,
+    /// `PROVIDER_<N>_WANTS_EMBEDDING=1`: this provider gets the query vector
+    /// and its checkpoint digest (ADR-1664, R4).
+    pub wants_embedding: bool,
 }
 
 /// Everything recall reads about its upstreams, validated.
@@ -82,6 +90,9 @@ pub struct Registry {
     pub rank: UpstreamConfig,
     pub rank_reserve: Duration,
     pub tag: UpstreamConfig,
+    /// `embed` (`EMBED_*`), read only when a provider wants an embedding: `None`
+    /// exactly when none does.
+    pub embed: Option<UpstreamConfig>,
 }
 
 /// The variable prefix of provider `name`: `PROVIDER_` and the name
@@ -119,6 +130,18 @@ fn number(
         Ok(value) if (min..=max).contains(&value) => Ok(value),
         _ => Err(format!(
             "{key} must be a whole number from {min} to {max} and is {raw:?}"
+        )),
+    }
+}
+
+/// A required `0` or `1`.
+fn flag(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> Result<bool, String> {
+    match required(lookup, key)?.as_str() {
+        "1" => Ok(true),
+        "0" => Ok(false),
+        other => Err(format!(
+            "{key} must be \"1\" or \"0\" and is {other:?}. It has no compiled-in default \
+             (ADR-0569); the chart renders it from `providers.<name>.wantsEmbedding`."
         )),
     }
 }
@@ -193,7 +216,7 @@ impl UpstreamConfig {
 impl Registry {
     /// Read and validate the registry through `lookup`. The order of the reads
     /// is the order of the refusals: the list, each provider, `rank`, the two
-    /// bounds, the cap product, then `tag`.
+    /// bounds, the cap product, `tag`, then `embed` when a provider wants it.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let names = provider_names(&lookup)?;
         let mut providers = Vec::with_capacity(names.len());
@@ -203,7 +226,15 @@ impl Registry {
                 &provider_prefix(&name),
                 &format!("providers.{name}"),
             )?;
-            providers.push(Provider { name, upstream });
+            let wants_embedding = flag(
+                &lookup,
+                &format!("{}_WANTS_EMBEDDING", provider_prefix(&name)),
+            )?;
+            providers.push(Provider {
+                name,
+                upstream,
+                wants_embedding,
+            });
         }
 
         let rank = UpstreamConfig::from_lookup(&lookup, "RANK", "rank")?;
@@ -216,6 +247,11 @@ impl Registry {
         )?;
         check_rank_cap(providers.len() as u64, provider_limit)?;
         let tag = UpstreamConfig::from_lookup(&lookup, "TAG", "tag")?;
+        let embed = if providers.iter().any(|p| p.wants_embedding) {
+            Some(UpstreamConfig::from_lookup(&lookup, "EMBED", "embed")?)
+        } else {
+            None
+        };
 
         Ok(Self {
             providers,
@@ -223,6 +259,7 @@ impl Registry {
             rank,
             rank_reserve: Duration::from_millis(reserve),
             tag,
+            embed,
         })
     }
 
@@ -237,12 +274,13 @@ impl Registry {
     }
 
     /// Every upstream's transport, for the watch set: the providers in order,
-    /// then `rank`, then `tag`.
+    /// then `rank`, then `tag`, then `embed` when it is read (ADR-0523).
     pub fn tls(&self) -> Vec<Option<&UpstreamTls>> {
         self.providers
             .iter()
             .map(|p| &p.upstream)
             .chain([&self.rank, &self.tag])
+            .chain(self.embed.as_ref())
             .map(|u| u.tls.as_ref())
             .collect()
     }

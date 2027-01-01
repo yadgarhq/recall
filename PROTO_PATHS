@@ -6,8 +6,10 @@
 # RetrievalProviderService on each provider, yadgar/rank/v1 on rank and
 # yadgar/tagapi/v1's TagService on tag (R3: ExpandTags and BatchGetTags,
 # ADR-1799). recall.proto and tagapi.proto import yadgar/tag/v1; it is named
-# here as well, because recall reads its messages directly.
+# here as well, because recall reads its messages directly. From R4 recall also
+# dials yadgar/embed/v1's EmbedService for the query vector (ADR-1664).
 yadgar/common/v1
+yadgar/embed/v1
 yadgar/recall/v1
 yadgar/rank/v1
 yadgar/tag/v1

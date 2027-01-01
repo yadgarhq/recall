@@ -38,35 +38,8 @@
               "minimum": 14,
               "maximum": 59
             },
-            "tls": {
-              "properties": {
-                "enabled": {
-                  "type": "boolean"
-                },
-                "caSecret": {},
-                "caSecretKey": {},
-                "domain": {},
-                "clientCertSecret": {},
-                "clientCertSecretKey": {},
-                "clientKeySecretKey": {}
-              },
-              "additionalProperties": false,
-              "required": ["enabled"]
-            }
-          },
-          "required": ["requestTimeoutSeconds"],
-          "additionalProperties": false
-        }
-      },
-      "patternProperties": {
-        "^[a-z][a-z0-9-]{0,31}$": {
-          "properties": {
-            "host": {},
-            "port": {},
-            "requestTimeoutSeconds": {
-              "type": "integer",
-              "minimum": 14,
-              "maximum": 59
+            "wantsEmbedding": {
+              "type": "boolean"
             },
             "tls": {
               "properties": {
@@ -84,7 +57,40 @@
               "required": ["enabled"]
             }
           },
-          "required": ["requestTimeoutSeconds"],
+          "required": ["requestTimeoutSeconds", "wantsEmbedding"],
+          "additionalProperties": false
+        }
+      },
+      "patternProperties": {
+        "^[a-z][a-z0-9-]{0,31}$": {
+          "properties": {
+            "host": {},
+            "port": {},
+            "requestTimeoutSeconds": {
+              "type": "integer",
+              "minimum": 14,
+              "maximum": 59
+            },
+            "wantsEmbedding": {
+              "type": "boolean"
+            },
+            "tls": {
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "caSecret": {},
+                "caSecretKey": {},
+                "domain": {},
+                "clientCertSecret": {},
+                "clientCertSecretKey": {},
+                "clientKeySecretKey": {}
+              },
+              "additionalProperties": false,
+              "required": ["enabled"]
+            }
+          },
+          "required": ["requestTimeoutSeconds", "wantsEmbedding"],
           "additionalProperties": false
         }
       },
@@ -121,6 +127,33 @@
         }
       },
       "required": ["requestTimeoutSeconds", "reserveMilliseconds"],
+      "additionalProperties": false
+    },
+    "embed": {
+      "properties": {
+        "host": {},
+        "port": {},
+        "requestTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 14,
+          "maximum": 59
+        },
+        "tls": {
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "caSecret": {},
+            "caSecretKey": {},
+            "domain": {},
+            "clientCertSecret": {},
+            "clientCertSecretKey": {},
+            "clientKeySecretKey": {}
+          },
+          "additionalProperties": false
+        }
+      },
+      "required": ["requestTimeoutSeconds"],
       "additionalProperties": false
     },
     "tag": {

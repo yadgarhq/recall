@@ -77,6 +77,7 @@
 //! cleartext, and nothing falls back to the platform trust store.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tonic::transport::Channel;
@@ -353,6 +354,10 @@ pub struct Dialled {
     prefix: String,
     channel: Channel,
     request_timeout: Duration,
+    /// For a provider that wants an embedding (R4), the `embed` channel its
+    /// query vector comes from. One `embed` channel is shared by every such
+    /// provider.
+    embed: Option<Arc<Dialled>>,
 }
 
 impl Dialled {
@@ -370,6 +375,13 @@ impl Dialled {
     /// the `ceiling` every inner call passes to `yadgar_dial::Deadline`.
     pub fn request_timeout(&self) -> Duration {
         self.request_timeout
+    }
+
+    /// `Some` exactly when this is a provider registered with
+    /// `PROVIDER_<N>_WANTS_EMBEDDING=1`: the `embed` upstream that makes its
+    /// query vector (ADR-1664).
+    pub fn embed(&self) -> Option<&Dialled> {
+        self.embed.as_deref()
     }
 }
 
@@ -426,16 +438,27 @@ pub async fn dial(upstream: &UpstreamConfig) -> Result<Dialled, BalanceError> {
         prefix: upstream.prefix.clone(),
         channel,
         request_timeout: upstream.request_timeout,
+        embed: None,
     })
 }
 
 /// Dial every upstream the registry names. The only errors are a transport
 /// that cannot be built (an unusable CA bundle, a bad verification domain);
-/// an upstream that is merely absent is not one of them.
+/// an upstream that is merely absent is not one of them. `embed` is dialled
+/// once, only when the registry read it, and handed to each provider that
+/// wants an embedding (R4).
 pub async fn connect_all(registry: &Registry) -> Result<Upstreams, BalanceError> {
+    let embed = match &registry.embed {
+        Some(upstream) => Some(Arc::new(dial(upstream).await?)),
+        None => None,
+    };
     let mut providers = Vec::with_capacity(registry.providers.len());
     for provider in &registry.providers {
-        providers.push((provider.name.clone(), dial(&provider.upstream).await?));
+        let mut dialled = dial(&provider.upstream).await?;
+        if provider.wants_embedding {
+            dialled.embed = embed.clone();
+        }
+        providers.push((provider.name.clone(), dialled));
     }
     Ok(Upstreams {
         providers,

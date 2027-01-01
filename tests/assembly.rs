@@ -706,6 +706,7 @@ fn the_registry_hands_every_upstream_bundle_to_the_watch_set() {
             mount.path(bundle).display().to_string(),
         ));
     }
+    vars.push(("PROVIDER_MEMORY_WANTS_EMBEDDING".into(), "0".into()));
     vars.push(("RECALL_PROVIDER_LIMIT".into(), "50".into()));
     vars.push(("RECALL_RANK_RESERVE_MILLISECONDS".into(), "6570".into()));
     let registry = yadgar_recall::registry::Registry::from_lookup(|k| {
@@ -722,6 +723,51 @@ fn the_registry_hands_every_upstream_bundle_to_the_watch_set() {
             config.path(),
         ],
         "each upstream's CA bundle is watched, in registration order, then rank's and tag's"
+    );
+}
+
+/// `embed`'s BUNDLE JOINS THE WATCH SET when a provider wants a vector (R4),
+/// after `tag`'s (ADR-0523). MUTATION: leave `embed` out of `Registry::tls`,
+/// and this is red.
+#[test]
+fn the_embed_bundle_joins_the_watch_set_when_a_provider_wants_a_vector() {
+    let mut files = generation("recall");
+    let ca = files
+        .iter()
+        .find(|(name, _)| name == "ca.pem")
+        .map(|(_, pem)| pem.clone())
+        .expect("the generation mints a CA bundle");
+    files.push(("embed-ca.pem".to_string(), ca));
+    let mount = Mount::new(&files);
+    let config = configuration("tlsRotation:\n  pollSeconds: 17\n  splayMaxSeconds: 941\n");
+
+    let mut vars: Vec<(String, String)> = vec![
+        ("RECALL_PROVIDERS".into(), "memory".into()),
+        ("PROVIDER_MEMORY_WANTS_EMBEDDING".into(), "1".into()),
+        ("RECALL_PROVIDER_LIMIT".into(), "50".into()),
+        ("RECALL_RANK_RESERVE_MILLISECONDS".into(), "6570".into()),
+    ];
+    for prefix in ["PROVIDER_MEMORY", "RANK", "TAG", "EMBED"] {
+        vars.push((format!("{prefix}_HOST"), "127.0.0.1".into()));
+        vars.push((format!("{prefix}_PORT"), "50052".into()));
+        vars.push((format!("{prefix}_REQUEST_TIMEOUT_SECONDS"), "15".into()));
+        vars.push((format!("{prefix}_TLS_ENABLED"), "0".into()));
+    }
+    vars.retain(|(k, _)| k != "EMBED_TLS_ENABLED");
+    vars.push(("EMBED_TLS_ENABLED".into(), "1".into()));
+    vars.push((
+        "EMBED_TLS_CA_FILE".into(),
+        mount.path("embed-ca.pem").display().to_string(),
+    ));
+    let registry = yadgar_recall::registry::Registry::from_lookup(|k| {
+        vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+    })
+    .expect("a complete registry");
+
+    assert_eq!(
+        rotate::watch_set(None, &registry.tls(), &config).watched(),
+        vec![mount.path("embed-ca.pem").as_path(), config.path()],
+        "embed's CA bundle is watched"
     );
 }
 

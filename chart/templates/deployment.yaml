@@ -201,6 +201,18 @@ spec:
             {{- end }}
             {{- $upstreams = append $upstreams (dict "prefix" "RANK" "block" .Values.rank "volume" "rank") }}
             {{- $upstreams = append $upstreams (dict "prefix" "TAG" "block" .Values.tag "volume" "tag") }}
+            {{- /* `embed` JOINS THE LIST ONLY WHILE A PROVIDER WANTS AN EMBEDDING (R4,
+            ADR-1664): the binary reads `EMBED_*` then and only then, so its env,
+            mount and volume render together or not at all. */}}
+            {{- $wantsEmbedding := false }}
+            {{- range $name := .Values.providerOrder }}
+            {{- if eq (index $.Values.providers $name).wantsEmbedding true }}
+            {{- $wantsEmbedding = true }}
+            {{- end }}
+            {{- end }}
+            {{- if $wantsEmbedding }}
+            {{- $upstreams = append $upstreams (dict "prefix" "EMBED" "block" .Values.embed "volume" "embed") }}
+            {{- end }}
             # THE PROVIDER REGISTRY (ADR-1660): the names in registration order,
             # and the per-provider candidate cap.
             - name: RECALL_PROVIDERS
@@ -210,6 +222,11 @@ spec:
             # ADR-1663: the time kept back from the fan-out for rank.
             - name: RECALL_RANK_RESERVE_MILLISECONDS
               value: {{ .Values.rank.reserveMilliseconds | int64 | quote }}
+            {{- /* Each provider's `wantsEmbedding` (R4, ADR-1660), exactly "1" or "0". */}}
+            {{- range $name := .Values.providerOrder }}
+            - name: {{ printf "PROVIDER_%s_WANTS_EMBEDDING" (upper (replace "-" "_" $name)) }}
+              value: {{ ternary "1" "0" (eq (index $.Values.providers $name).wantsEmbedding true) | quote }}
+            {{- end }}
             {{- range $u := $upstreams }}
             # The headless Service (D23), its port, and the ceiling on one call
             # (ADR-0925; no compiled-in default, ADR-0569).
