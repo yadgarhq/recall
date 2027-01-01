@@ -46,7 +46,7 @@ pub const QUERY_MAX_BYTES: usize = 4_096;
 /// The most `exclude_urns` one request carries (plan step 1).
 pub const EXCLUDE_URNS_MAX: usize = 500;
 
-/// The hits a `limit` of 0 or below means (plan step 1).
+/// The hits a `limit` of 0 means (plan step 1). A negative `limit` is refused.
 pub const LIMIT_UNSET: usize = 10;
 
 /// The most hits one answer carries (plan step 1).
@@ -93,8 +93,8 @@ struct Valid<'a> {
     request: &'a RecallRequest,
 }
 
-/// Step 1: the scope, the query, `exclude_urns` and `providers`; `limit`
-/// clamped.
+/// Step 1: the scope, the query, `exclude_urns`, `limit` and `providers`;
+/// `limit` refused when negative, else clamped.
 fn validate<'a>(upstreams: &Upstreams, request: &'a RecallRequest) -> Result<Valid<'a>, Status> {
     let scope = request
         .scope
@@ -115,6 +115,12 @@ fn validate<'a>(upstreams: &Upstreams, request: &'a RecallRequest) -> Result<Val
             request.exclude_urns.len()
         )));
     }
+    if request.limit < 0 {
+        return Err(Status::invalid_argument(format!(
+            "limit is {}; it must not be negative",
+            request.limit
+        )));
+    }
     let registered = upstreams.providers();
     if let Some(unknown) = request
         .providers
@@ -133,7 +139,7 @@ fn validate<'a>(upstreams: &Upstreams, request: &'a RecallRequest) -> Result<Val
         .cloned()
         .collect();
     let limit = match usize::try_from(request.limit) {
-        Ok(0) | Err(_) => LIMIT_UNSET,
+        Ok(0) | Err(_) => LIMIT_UNSET, // Err is unreachable: refused above.
         Ok(n) => n.min(LIMIT_MAX),
     };
     Ok(Valid {
