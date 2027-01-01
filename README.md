@@ -7,12 +7,16 @@ candidates, reranks them through `rank`, and resolves tag names through `tag`.
 
 Stage R2 built the skeleton: boot, serving TLS, the provider registry read
 from chart values (ADR-1660), and lazy dials to every provider, `rank` and
-`tag`. **Stage R3 (this release) serves `Recall`:** it resolves `require_tags`
+`tag`. Stage R3 serves `Recall`: it resolves `require_tags`
 once with tag `ExpandTags`, fans out under the caller's deadline less the rank
 reserve (ADR-1663), merges by URN, cuts snippets to 1,024 bytes (ADR-1665),
 reranks through `rank`, degrades loudly when `rank` or a provider fails
 (ADR-1662), and maps the hits' tag ids once with `BatchGetTags` (ADR-1799).
-The query embedding is R4's. The gRPC health service (`grpc.health.v1`)
+**Stage R4 (this release) adds the query embedding (ADR-1664):** when a
+provider the request asks is registered with `wantsEmbedding`, recall calls
+`embed` once with the query, under at most half of the fan-out's time, and
+sends the vector and its checkpoint digest to those providers only. When
+`embed` fails, they get an empty vector and search lexically. The gRPC health service (`grpc.health.v1`)
 answers `SERVING`.
 
 The repository was created from `yadgarhq/module-template` (ADR-1617).
@@ -154,13 +158,15 @@ cargo test     # the boot, the registry and the chart; they need no upstream
 
 ## Configuration
 
-<PREFIX> is `PROVIDER_<N>` for each provider, `RANK` or `TAG`.
+<PREFIX> is `PROVIDER_<N>` for each provider, `RANK`, `TAG` or `EMBED`.
+`EMBED_*` is read only while some `PROVIDER_<N>_WANTS_EMBEDDING` is `1`.
 
 | variable                                                 | required? — and what the chart renders                               |                                                                                                                                                                                                                                                                                                   |
 | -------------------------------------------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `RECALL_PROVIDERS`                                       | required — from `providerOrder`                                      | the provider names in registration order                                                                                                                                                                                                                                                          |
 | `RECALL_PROVIDER_LIMIT`                                  | required — from `providerLimit`                                      | the per-provider candidate cap, 1..=50                                                                                                                                                                                                                                                            |
 | `RECALL_RANK_RESERVE_MILLISECONDS`                       | required — from `rank.reserveMilliseconds`                           | the time kept for `rank`, 0..=10000 ms (ADR-1663)                                                                                                                                                                                                                                                 |
+| `PROVIDER_<N>_WANTS_EMBEDDING`                           | required — from `providers.<n>.wantsEmbedding`                       | exactly `1` (gets the query vector, R4) or `0`                                                                                                                                                                                                                                                    |
 | `<PREFIX>_HOST` / `<PREFIX>_PORT`                        | required — from the block's `host` / `port`                          | the upstream's headless Service                                                                                                                                                                                                                                                                   |
 | `<PREFIX>_REQUEST_TIMEOUT_SECONDS`                       | required — from the block's `requestTimeoutSeconds`                  | the ceiling on one call, 14..=59 (dial's range)                                                                                                                                                                                                                                                   |
 | `<PREFIX>_TLS_ENABLED`                                   | required, no default (ADR-0845) — from the block's `tls.enabled`     | exactly `1` (TLS) or `0` (cleartext)                                                                                                                                                                                                                                                              |

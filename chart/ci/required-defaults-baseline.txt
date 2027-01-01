@@ -11,9 +11,17 @@ server.limits.maxHeaderListBytes  # ADR-1140 OK: DEFAULT-OK in the ratified list
 tls.certSecret  # ADR-1140 OK: DEFAULT-OK in the ratified list, yet gated by (c); default recall-tls needs a ruling: drop the gate source or reclassify (ADR-1140 decision 5). serving-cert Secret name; wrong name fails mount, clients fail verification
 tls.certSecretKey  # ADR-1140 OK: DEFAULT-OK in the ratified list, yet gated by (c); default tls.crt needs a ruling: drop the gate source or reclassify (ADR-1140 decision 5). key name inside a named Secret; template required refuses empty; wrong key fails mount, weakens nothing
 tls.keySecretKey  # ADR-1140 OK: DEFAULT-OK in the ratified list, yet gated by (c); default tls.key needs a ruling: drop the gate source or reclassify (ADR-1140 decision 5). key name inside a named Secret; template required refuses empty; wrong key fails mount, weakens nothing
+embed.requestTimeoutSeconds  # ADR-1140 unclassified: new in recall R4 (yaadgaar 771): plans/the-recall-module.md § R4 makes it schema-required WITH the stated value 15; classifying it is recall P6 (ADR-1660)
+embed.tls.caSecret  # ADR-1140 unclassified: new in recall R4 (yaadgaar 771): an upstream TLS key in rank.tls's shape; classifying it is recall P6 (ADR-1660)
+embed.tls.caSecretKey  # ADR-1140 unclassified: new in recall R4 (yaadgaar 771): an upstream TLS key in rank.tls's shape; classifying it is recall P6 (ADR-1660)
+embed.tls.clientCertSecret  # ADR-1140 unclassified: new in recall R4 (yaadgaar 771): an upstream TLS key in rank.tls's shape; classifying it is recall P6 (ADR-1660)
+embed.tls.clientCertSecretKey  # ADR-1140 unclassified: new in recall R4 (yaadgaar 771): an upstream TLS key in rank.tls's shape; classifying it is recall P6 (ADR-1660)
+embed.tls.clientKeySecretKey  # ADR-1140 unclassified: new in recall R4 (yaadgaar 771): an upstream TLS key in rank.tls's shape; classifying it is recall P6 (ADR-1660)
+embed.tls.domain  # ADR-1140 unclassified: new in recall R4 (yaadgaar 771): an upstream TLS key in rank.tls's shape; classifying it is recall P6 (ADR-1660)
 providerLimit  # ADR-1140 unclassified: new in recall R2 (yaadgaar 766): plans/the-recall-module.md § R2 makes it schema-required WITH the stated value; classifying it is recall P6 (ADR-1660)
 providerOrder  # ADR-1140 unclassified: new in recall R2 (yaadgaar 766): plans/the-recall-module.md § R2 makes it schema-required WITH the stated value; classifying it is recall P6 (ADR-1660)
 providers.memory.requestTimeoutSeconds  # ADR-1140 unclassified: new in recall R2 (yaadgaar 766): plans/the-recall-module.md § R2 makes it schema-required WITH the stated value; classifying it is recall P6 (ADR-1660)
+providers.memory.wantsEmbedding  # ADR-1140 unclassified: new in recall R4 (yaadgaar 771): plans/the-recall-module.md § R4 makes it a schema boolean, required here WITH the value false; classifying it is recall P6 (ADR-1660)
 providers.memory.tls.caSecret  # ADR-1140 unclassified: new in recall R2 (yaadgaar 766): an upstream TLS key in the recallDb.tls shape it replaces; classifying it is recall P6 (ADR-1660)
 providers.memory.tls.caSecretKey  # ADR-1140 unclassified: new in recall R2 (yaadgaar 766): an upstream TLS key in the recallDb.tls shape it replaces; classifying it is recall P6 (ADR-1660)
 providers.memory.tls.clientCertSecret  # ADR-1140 unclassified: new in recall R2 (yaadgaar 766): an upstream TLS key in the recallDb.tls shape it replaces; classifying it is recall P6 (ADR-1660)

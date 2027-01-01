@@ -18,10 +18,11 @@ use serde_json::Value;
 
 /// The upstream blocks, as key paths, with the variable prefix each renders
 /// under.
-const BLOCKS: [(&[&str], &str); 3] = [
+const BLOCKS: [(&[&str], &str); 4] = [
     (&["providers", "memory"], "PROVIDER"),
     (&["rank"], "RANK"),
     (&["tag"], "TAG"),
+    (&["embed"], "EMBED"),
 ];
 
 fn read(relative: &str) -> String {

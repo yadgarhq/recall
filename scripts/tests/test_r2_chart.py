@@ -8,8 +8,8 @@ R2 chart criteria (plans/the-recall-module.md, § R2; ADR-1660):
   naming the provider;
 - the bounds the schema states for the registry's knobs, and the defaults
   `values.yaml` ships;
-- the NetworkPolicy admits the gateway alone on 50052, and lets recall dial
-  the `memory`, `rank` and `tag` pods on 50052, and DNS.
+- the NetworkPolicy admits the gateway alone on 50052 and renders no egress
+  rule (module egress policies are declined; the callee admits the caller).
 
 Every render goes through `chart/ci/values.yaml` first, as every other suite
 here does.
@@ -38,6 +38,7 @@ WIKI = {
     "host": "wiki",
     "port": 50053,
     "requestTimeoutSeconds": 17,
+    "wantsEmbedding": False,
     "tls": {"enabled": False},
 }
 
@@ -220,38 +221,20 @@ def test_ingress_admits_the_gateway_alone_on_50052(tmp_path):
     ]
 
 
-def test_egress_reaches_memory_rank_and_tag_on_50052_and_dns(tmp_path):
-    egress = policy(render(tmp_path, {"networkPolicy": {"enabled": True}}), "recall-egress")
-    assert egress["spec"]["podSelector"] == {"matchLabels": {"app": "recall"}}
-    assert egress["spec"]["policyTypes"] == ["Egress"]
-    rules = egress["spec"]["egress"]
-    for app in ("memory", "rank", "tag"):
-        assert {
-            "ports": [{"protocol": "TCP", "port": 50052}],
-            "to": [{"podSelector": {"matchLabels": {"app": app}}}],
-        } in rules, app
-    dns = rules[-1]
-    assert dns["ports"] == [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]
-    assert dns["to"] == [
-        {
-            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
-            "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
-        }
-    ]
-    assert len(rules) == 4, rules
-
-
-def test_a_registered_provider_joins_the_egress(tmp_path):
+def test_no_egress_rule_renders(tmp_path):
+    """Plan § R2 and § R4 (as amended by docs#402): module egress policies are
+    declined, so no rendered NetworkPolicy carries an egress rule or the
+    Egress type, whichever providers are registered or want an embedding."""
     body = {
         "networkPolicy": {"enabled": True},
         "providerOrder": ["memory", "wiki"],
-        "providers": {"wiki": WIKI},
+        "providers": {"memory": {"wantsEmbedding": True}, "wiki": WIKI},
     }
-    egress = policy(render(tmp_path, body), "recall-egress")
-    assert {
-        "ports": [{"protocol": "TCP", "port": 50053}],
-        "to": [{"podSelector": {"matchLabels": {"app": "wiki"}}}],
-    } in egress["spec"]["egress"]
+    policies = [d for d in docs(render(tmp_path, body)) if d["kind"] == "NetworkPolicy"]
+    assert [p["metadata"]["name"] for p in policies] == ["recall-ingress"]
+    for found in policies:
+        assert "egress" not in found["spec"], found
+        assert "Egress" not in found["spec"]["policyTypes"], found
 
 
 def test_no_policy_renders_while_it_is_off(tmp_path):

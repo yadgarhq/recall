@@ -1,9 +1,9 @@
 //! Generates `yadgar/recall/v1`, `yadgar/rank/v1`, `yadgar/tag/v1`,
-//! `yadgar/tagapi/v1` and the `yadgar/common/v1` Scope they carry from the
-//! vendored `proto/` (D70). The same shape as yadgarhq/rank's build script.
+//! `yadgar/tagapi/v1`, `yadgar/embed/v1` and the `yadgar/common/v1` Scope they
+//! carry from the vendored `proto/` (D70). The same shape as yadgarhq/rank's build script.
 //! Both halves are built: recall serves `RecallService` and is a client of
-//! every provider's `RetrievalProviderService`, of `RankService` and of tag's
-//! `TagService` (`tagapi/v1`).
+//! every provider's `RetrievalProviderService`, of `RankService`, of tag's
+//! `TagService` (`tagapi/v1`) and, from R4, of `EmbedService` (ADR-1664).
 
 use std::path::Path;
 
@@ -37,6 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "proto/yadgar/tagapi/v1/tagapi.proto",
                 "proto/yadgar/recall/v1/recall.proto",
                 "proto/yadgar/rank/v1/rank.proto",
+                "proto/yadgar/embed/v1/embed.proto",
             ],
             &includes[..],
         )?;
