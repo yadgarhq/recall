@@ -8,6 +8,15 @@
 //! deadline-derived bound, so a provider that answered `DEADLINE_EXCEEDED` by
 //! itself, early, is an ordinary failure and does not count.
 //!
+//! **AN EMPTY PARTIAL ANSWER AT THE BOUND IS A CUT TOO (#1547).** A real
+//! provider cut by the deadline answers OK with `partial = true` (recall.proto
+//! `SearchResponse.partial`, ADR-1725, memory plan M12), and dial's margin makes
+//! that answer arrive about [`DEADLINE_MARGIN`] BEFORE recall's bound. An answer
+//! that is partial, has no candidates, and arrives within [`CUT_WINDOW`] of the
+//! bound ([`cut_at_bound`]) ended because the bound passed, so step 7 counts it
+//! with [`Failure::Bound`]. A partial answer earlier than that, or one that
+//! carries candidates, is an ordinary degraded provider.
+//!
 //! **THE CALLS RUN AS TASKS OF A `JoinSet`**, which aborts them when it is
 //! dropped. When tonic drops this handler (the caller went away), every
 //! `Search` still in flight is dropped with it, and its stream is reset.
@@ -34,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::OnceCell;
 use tonic::{Code, Request, Status};
-use yadgar_dial::Deadline;
+use yadgar_dial::{Deadline, DEADLINE_MARGIN};
 
 use crate::pb::yadgar::embed::v1::embed_service_client::EmbedServiceClient;
 use crate::pb::yadgar::embed::v1::{EmbedKind, EmbedRequest, EmbedResponse};
@@ -45,6 +54,18 @@ use crate::upstream::Dialled;
 /// The part of the fan-out's remaining time the `embed` call may take: one
 /// over this. See the module comment.
 pub const EMBED_SHARE: u32 = 2;
+
+/// How close to its bound an empty partial answer must arrive to count as cut
+/// by the deadline: dial's margin at the provider, once more for one hop
+/// further down (memory to memory-db, graph to graph-db), plus 25 ms for the
+/// network. Decided under ADR-1804 (#1547). See [`cut_at_bound`].
+pub const CUT_WINDOW: Duration = Duration::from_millis(2 * DEADLINE_MARGIN.as_millis() as u64 + 25);
+
+/// Whether an OK answer ended because the bound passed (#1547): partial, no
+/// candidates, and arrived at or after `expires − CUT_WINDOW`.
+pub fn cut_at_bound(partial: bool, candidates: usize, arrived: Instant, expires: Instant) -> bool {
+    partial && candidates == 0 && arrived + CUT_WINDOW >= expires
+}
 
 /// The query vector and its checkpoint digest, or two empties (the lexical
 /// fallback).
@@ -121,6 +142,9 @@ pub struct Answer {
     pub degraded: bool,
     /// Why the call failed, if it did.
     pub failure: Option<Failure>,
+    /// It answered partial and empty at its bound ([`cut_at_bound`]): for
+    /// step 7 it ended at the bound, like [`Failure::Bound`].
+    pub cut: bool,
 }
 
 /// `Search` every provider in `selected` in parallel, each with a copy of
@@ -150,11 +174,12 @@ pub async fn search(
                 search.query_embedding_checkpoint_sha256 = checkpoint;
             }
             let mut client = RetrievalProviderServiceClient::new(channel);
+            let expires = Instant::now() + deadline.bound(ceiling);
             let result = bounded(&deadline, ceiling, Request::new(search), |r| {
                 client.search(r)
             })
             .await;
-            (index, answer(name, result))
+            (index, answer(name, result, expires))
         });
     }
     let mut answers: Vec<(usize, Answer)> = Vec::with_capacity(selected.len());
@@ -216,9 +241,16 @@ fn usable(response: EmbedResponse) -> Result<Vector, &'static str> {
 fn answer(
     name: String,
     result: Result<crate::pb::yadgar::recall::v1::SearchResponse, Failure>,
+    expires: Instant,
 ) -> Answer {
     match result {
         Ok(response) => Answer {
+            cut: cut_at_bound(
+                response.partial,
+                response.candidates.len(),
+                Instant::now(),
+                expires,
+            ),
             name,
             candidates: response.candidates,
             degraded: response.partial,
@@ -231,7 +263,51 @@ fn answer(
                 candidates: Vec::new(),
                 degraded: true,
                 failure: Some(failure),
+                cut: false,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BOUND: Duration = Duration::from_millis(400);
+
+    #[test]
+    fn an_empty_partial_answer_at_the_margin_is_a_cut() {
+        let sent = Instant::now();
+        let expires = sent + BOUND;
+        assert!(cut_at_bound(true, 0, expires - DEADLINE_MARGIN, expires));
+        assert!(cut_at_bound(
+            true,
+            0,
+            expires - 2 * DEADLINE_MARGIN,
+            expires
+        ));
+        assert!(cut_at_bound(true, 0, expires - CUT_WINDOW, expires));
+        assert!(cut_at_bound(true, 0, expires, expires));
+    }
+
+    #[test]
+    fn an_early_partial_answer_is_not_a_cut() {
+        let sent = Instant::now();
+        let expires = sent + BOUND;
+        let just_early = expires - CUT_WINDOW - Duration::from_millis(1);
+        assert!(!cut_at_bound(true, 0, just_early, expires));
+        assert!(!cut_at_bound(true, 0, sent, expires));
+    }
+
+    #[test]
+    fn a_partial_answer_with_candidates_is_not_a_cut() {
+        let expires = Instant::now() + BOUND;
+        assert!(!cut_at_bound(true, 1, expires - DEADLINE_MARGIN, expires));
+    }
+
+    #[test]
+    fn a_whole_answer_is_not_a_cut() {
+        let expires = Instant::now() + BOUND;
+        assert!(!cut_at_bound(false, 0, expires - DEADLINE_MARGIN, expires));
     }
 }
