@@ -327,3 +327,109 @@ async fn one_result_beside_a_cut_provider_is_ok_and_partial() {
     assert_eq!(answer.degraded_providers, ["wiki"]);
     assert_eq!(urns(&answer.hits), ["m1"]);
 }
+
+/// Every provider answered status DEADLINE_EXCEEDED `DEADLINE_MARGIN` before
+/// the deadline it was sent: how a provider answers when the caller's own
+/// deadline cuts it (ADR-1919 (2)). Those calls ended because recall's bound
+/// passed, so the answer is DEADLINE_EXCEEDED (step 7, #1547 option (b)),
+/// naming both, and rank is not called.
+#[tokio::test]
+async fn every_provider_deadline_exceeded_at_the_margin_is_deadline_exceeded() {
+    let mut w = world(RESERVE_MS).await;
+    for stub in [&w.memory, &w.wiki] {
+        stub.fails(Code::DeadlineExceeded);
+        stub.answers_before_deadline(yadgar_dial::DEADLINE_MARGIN);
+    }
+    let started = Instant::now();
+    let error = w
+        .client
+        .recall(within(ask("borrow", 10), Duration::from_secs(1)))
+        .await
+        .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_millis(1_200),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(error.code(), Code::DeadlineExceeded, "{error:?}");
+    assert!(error.message().contains("memory"), "{error:?}");
+    assert!(error.message().contains("wiki"), "{error:?}");
+    for stub in [&w.memory, &w.wiki] {
+        assert_eq!(stub.probe.completed(), 1, "{} answered", stub.name);
+    }
+    assert_eq!(w.rank.probe.calls(), 0);
+}
+
+/// The same one hop further down: a provider that passes through its own
+/// upstream's DEADLINE_EXCEEDED answers two margins before recall's bound.
+#[tokio::test]
+async fn a_deadline_exceeded_two_margins_before_the_bound_is_still_the_deadline() {
+    let mut w = world(RESERVE_MS).await;
+    for stub in [&w.memory, &w.wiki] {
+        stub.fails(Code::DeadlineExceeded);
+        stub.answers_before_deadline(2 * yadgar_dial::DEADLINE_MARGIN);
+    }
+    let error = w
+        .client
+        .recall(within(ask("borrow", 10), Duration::from_secs(1)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::DeadlineExceeded, "{error:?}");
+}
+
+/// A new provider that passes the cut through as DEADLINE_EXCEEDED beside an
+/// old provider that answers partial and empty at the bound (recall v0.3.1's
+/// rule): both ended at the bound, so the answer is DEADLINE_EXCEEDED.
+#[tokio::test]
+async fn a_deadline_exceeded_beside_an_empty_partial_at_the_bound_is_the_deadline() {
+    let mut w = world(RESERVE_MS).await;
+    w.memory.fails(Code::DeadlineExceeded);
+    w.memory
+        .answers_before_deadline(yadgar_dial::DEADLINE_MARGIN);
+    w.wiki.returns_partial(vec![]);
+    w.wiki.answers_before_deadline(yadgar_dial::DEADLINE_MARGIN);
+    let error = w
+        .client
+        .recall(within(ask("borrow", 10), Duration::from_secs(1)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::DeadlineExceeded, "{error:?}");
+}
+
+/// A DEADLINE_EXCEEDED well inside the bound did not end at recall's bound:
+/// with one such provider beside one cut at the margin, the answer stays
+/// UNAVAILABLE.
+#[tokio::test]
+async fn an_early_deadline_exceeded_is_not_a_deadline_cut() {
+    let mut w = world(RESERVE_MS).await;
+    w.memory.fails(Code::DeadlineExceeded);
+    w.memory
+        .answers_before_deadline(yadgar_dial::DEADLINE_MARGIN);
+    w.wiki.fails(Code::DeadlineExceeded);
+    // The bound is about 400 ms; wiki answers about 100 ms into it.
+    w.wiki.answers_before_deadline(Duration::from_millis(300));
+    let error = w
+        .client
+        .recall(within(ask("borrow", 10), Duration::from_secs(1)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable, "{error:?}");
+    assert!(error.message().contains("memory"), "{error:?}");
+    assert!(error.message().contains("wiki"), "{error:?}");
+}
+
+/// Another status at the bound is a failure, not a cut: UNAVAILABLE stays.
+#[tokio::test]
+async fn another_status_at_the_bound_is_not_a_deadline_cut() {
+    let mut w = world(RESERVE_MS).await;
+    for stub in [&w.memory, &w.wiki] {
+        stub.fails(Code::Unavailable);
+        stub.answers_before_deadline(yadgar_dial::DEADLINE_MARGIN);
+    }
+    let error = w
+        .client
+        .recall(within(ask("borrow", 10), Duration::from_secs(1)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable, "{error:?}");
+}
