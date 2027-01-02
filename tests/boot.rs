@@ -246,10 +246,12 @@ fn the_listening_line_is_never_logged_before_the_port_accepts_a_connection() {
 #[test]
 fn the_rigs_overlay_is_volatile_so_its_teardown_does_not_flush_the_host_disk() {
     let table = mountinfo();
+    // The host may itself be an overlay (a container runner): take the mount
+    // on `/etc`, the fifth field, which is the rig's.
     let line = table
         .lines()
-        .find(|l| l.contains(" - overlay overlay "))
-        .unwrap_or_else(|| panic!("no overlay mount in:\n{table}"));
+        .rfind(|l| l.split(' ').nth(4) == Some("/etc") && l.contains(" - overlay overlay "))
+        .unwrap_or_else(|| panic!("no overlay mount on /etc in:\n{table}"));
     // Older kernels show the flag as `volatile`, newer ones as `fsync=volatile`.
     let super_options = line.rsplit(" - overlay overlay ").next().unwrap();
     assert!(
