@@ -17,6 +17,14 @@
 //! with [`Failure::Bound`]. A partial answer earlier than that, or one that
 //! carries candidates, is an ordinary degraded provider.
 //!
+//! **SO IS A DEADLINE_EXCEEDED AT THE BOUND (#1547 option (b), ADR-1919 (2)).**
+//! A provider cut by the caller's own deadline passes the cut through as
+//! status `DEADLINE_EXCEEDED`, and it too arrives within [`CUT_WINDOW`] of the
+//! bound. [`deadline_at_bound`] counts that status as a cut for step 7. The
+//! same status earlier than the window is the provider's own failure and
+//! stays [`Failure::Status`]. Old providers that answer partial and empty at
+//! the bound still count through [`cut_at_bound`].
+//!
 //! **THE CALLS RUN AS TASKS OF A `JoinSet`**, which aborts them when it is
 //! dropped. When tonic drops this handler (the caller went away), every
 //! `Search` still in flight is dropped with it, and its stream is reset.
@@ -64,7 +72,20 @@ pub const CUT_WINDOW: Duration = Duration::from_millis(2 * DEADLINE_MARGIN.as_mi
 /// Whether an OK answer ended because the bound passed (#1547): partial, no
 /// candidates, and arrived at or after `expires − CUT_WINDOW`.
 pub fn cut_at_bound(partial: bool, candidates: usize, arrived: Instant, expires: Instant) -> bool {
-    partial && candidates == 0 && arrived + CUT_WINDOW >= expires
+    partial && candidates == 0 && near_bound(arrived, expires)
+}
+
+/// Whether a failed call ended because the bound passed (#1547 option (b),
+/// ADR-1919 (2)): the provider answered status `DEADLINE_EXCEEDED` at or after
+/// `expires − CUT_WINDOW`.
+pub fn deadline_at_bound(failure: &Failure, arrived: Instant, expires: Instant) -> bool {
+    matches!(failure, Failure::Status(status) if status.code() == Code::DeadlineExceeded)
+        && near_bound(arrived, expires)
+}
+
+/// At or after `expires − CUT_WINDOW`.
+fn near_bound(arrived: Instant, expires: Instant) -> bool {
+    arrived + CUT_WINDOW >= expires
 }
 
 /// The query vector and its checkpoint digest, or two empties (the lexical
@@ -142,8 +163,9 @@ pub struct Answer {
     pub degraded: bool,
     /// Why the call failed, if it did.
     pub failure: Option<Failure>,
-    /// It answered partial and empty at its bound ([`cut_at_bound`]): for
-    /// step 7 it ended at the bound, like [`Failure::Bound`].
+    /// It answered partial and empty at its bound ([`cut_at_bound`]), or
+    /// status `DEADLINE_EXCEEDED` at it ([`deadline_at_bound`]): for step 7 it
+    /// ended at the bound, like [`Failure::Bound`].
     pub cut: bool,
 }
 
@@ -259,11 +281,11 @@ fn answer(
         Err(failure) => {
             tracing::warn!(provider = %name, reason = %failure.describe(), "provider degraded");
             Answer {
+                cut: deadline_at_bound(&failure, Instant::now(), expires),
                 name,
                 candidates: Vec::new(),
                 degraded: true,
                 failure: Some(failure),
-                cut: false,
             }
         }
     }
@@ -303,6 +325,58 @@ mod tests {
     fn a_partial_answer_with_candidates_is_not_a_cut() {
         let expires = Instant::now() + BOUND;
         assert!(!cut_at_bound(true, 1, expires - DEADLINE_MARGIN, expires));
+    }
+
+    fn status(code: Code) -> Failure {
+        Failure::Status(Status::new(code, "stub"))
+    }
+
+    #[test]
+    fn a_deadline_exceeded_at_the_margin_is_a_cut() {
+        let expires = Instant::now() + BOUND;
+        let deadline = status(Code::DeadlineExceeded);
+        assert!(deadline_at_bound(
+            &deadline,
+            expires - DEADLINE_MARGIN,
+            expires
+        ));
+        assert!(deadline_at_bound(
+            &deadline,
+            expires - 2 * DEADLINE_MARGIN,
+            expires
+        ));
+        assert!(deadline_at_bound(&deadline, expires - CUT_WINDOW, expires));
+        assert!(deadline_at_bound(&deadline, expires, expires));
+    }
+
+    #[test]
+    fn an_early_deadline_exceeded_is_not_a_cut() {
+        let sent = Instant::now();
+        let expires = sent + BOUND;
+        let deadline = status(Code::DeadlineExceeded);
+        let just_early = expires - CUT_WINDOW - Duration::from_millis(1);
+        assert!(!deadline_at_bound(&deadline, just_early, expires));
+        assert!(!deadline_at_bound(&deadline, sent, expires));
+    }
+
+    #[test]
+    fn another_status_at_the_bound_is_not_a_cut() {
+        let expires = Instant::now() + BOUND;
+        for code in [Code::Unavailable, Code::Cancelled, Code::Internal] {
+            assert!(!deadline_at_bound(
+                &status(code),
+                expires - DEADLINE_MARGIN,
+                expires
+            ));
+        }
+    }
+
+    #[test]
+    fn recalls_own_bound_is_not_counted_here() {
+        // Failure::Bound already ends at the bound; this check is only for a
+        // status the provider answered.
+        let expires = Instant::now() + BOUND;
+        assert!(!deadline_at_bound(&Failure::Bound, expires, expires));
     }
 
     #[test]

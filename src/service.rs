@@ -162,8 +162,8 @@ fn fan_out_deadline(own: &Deadline, reserve: Duration) -> (Deadline, bool) {
 }
 
 /// Step 7: every selected provider degraded and nothing came back. A call cut
-/// at its bound, or answered partial and empty at it (#1547), ended at the
-/// bound.
+/// at its bound, or answered partial and empty at it, or answered status
+/// DEADLINE_EXCEEDED at it (#1547, ADR-1919 (2)), ended at the bound.
 fn all_degraded(answers: &[Answer]) -> Status {
     let named: Vec<String> = answers
         .iter()
