@@ -161,18 +161,24 @@ fn fan_out_deadline(own: &Deadline, reserve: Duration) -> (Deadline, bool) {
     }
 }
 
-/// Step 7: every selected provider degraded and nothing came back.
+/// Step 7: every selected provider degraded and nothing came back. A call cut
+/// at its bound, or answered partial and empty at it (#1547), ended at the
+/// bound.
 fn all_degraded(answers: &[Answer]) -> Status {
     let named: Vec<String> = answers
         .iter()
         .map(|a| match &a.failure {
             Some(failure) => format!("{} ({})", a.name, failure.describe()),
+            None if a.cut => format!(
+                "{} (partial, no candidates, at recall's deadline-derived bound)",
+                a.name
+            ),
             None => format!("{} (partial, no candidates)", a.name),
         })
         .collect();
     let every_bound = answers
         .iter()
-        .all(|a| matches!(a.failure, Some(Failure::Bound)));
+        .all(|a| a.cut || matches!(a.failure, Some(Failure::Bound)));
     let what = named.join(", ");
     if every_bound {
         Status::deadline_exceeded(format!(

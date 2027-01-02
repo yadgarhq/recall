@@ -236,3 +236,94 @@ async fn a_provider_whose_connect_hangs_is_cut_at_the_bound() {
     assert_eq!(answer.degraded_providers, ["wiki"]);
     assert_eq!(urns(&answer.hits), ["m1"]);
 }
+
+/// Every provider answered OK, partial and empty, `DEADLINE_MARGIN` before the
+/// deadline it was sent: how memory and graph answer when the deadline cuts
+/// their own inner call (dial's margin, F13). Those calls ended because
+/// recall's bound passed, so the answer is DEADLINE_EXCEEDED (step 7, #1547),
+/// naming both, and rank is not called.
+#[tokio::test]
+async fn every_provider_partial_and_empty_at_the_margin_is_deadline_exceeded() {
+    let mut w = world(RESERVE_MS).await;
+    for stub in [&w.memory, &w.wiki] {
+        stub.returns_partial(vec![]);
+        stub.answers_before_deadline(yadgar_dial::DEADLINE_MARGIN);
+    }
+    let started = Instant::now();
+    let error = w
+        .client
+        .recall(within(ask("borrow", 10), Duration::from_secs(1)))
+        .await
+        .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_millis(1_200),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(error.code(), Code::DeadlineExceeded, "{error:?}");
+    assert!(error.message().contains("memory"), "{error:?}");
+    assert!(error.message().contains("wiki"), "{error:?}");
+    for stub in [&w.memory, &w.wiki] {
+        assert_eq!(stub.probe.completed(), 1, "{} answered", stub.name);
+    }
+    assert_eq!(w.rank.probe.calls(), 0);
+}
+
+/// The same one hop further down: a provider whose own upstream was cut at ITS
+/// margin answers two margins before recall's bound. That is still the
+/// deadline, not an outage.
+#[tokio::test]
+async fn a_cut_two_margins_before_the_bound_is_still_the_deadline() {
+    let mut w = world(RESERVE_MS).await;
+    for stub in [&w.memory, &w.wiki] {
+        stub.returns_partial(vec![]);
+        stub.answers_before_deadline(2 * yadgar_dial::DEADLINE_MARGIN);
+    }
+    let error = w
+        .client
+        .recall(within(ask("borrow", 10), Duration::from_secs(1)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::DeadlineExceeded, "{error:?}");
+}
+
+/// A partial, empty answer well inside the bound is a degraded provider, not a
+/// deadline cut: with one such provider beside a cut one, the answer stays
+/// UNAVAILABLE (step 7: DEADLINE_EXCEEDED only when EVERY call ended at the
+/// bound).
+#[tokio::test]
+async fn an_early_partial_answer_is_not_a_deadline_cut() {
+    let mut w = world(RESERVE_MS).await;
+    w.memory.returns_partial(vec![]);
+    w.memory
+        .answers_before_deadline(yadgar_dial::DEADLINE_MARGIN);
+    w.wiki.returns_partial(vec![]);
+    // The bound is about 400 ms; wiki answers about 100 ms into it.
+    w.wiki.answers_before_deadline(Duration::from_millis(300));
+    let error = w
+        .client
+        .recall(within(ask("borrow", 10), Duration::from_secs(1)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable, "{error:?}");
+    assert!(error.message().contains("memory"), "{error:?}");
+    assert!(error.message().contains("wiki"), "{error:?}");
+}
+
+/// One real result beside a provider cut at the margin: the answer is OK with
+/// the result, and the cut provider is named in `degraded_providers`.
+#[tokio::test]
+async fn one_result_beside_a_cut_provider_is_ok_and_partial() {
+    let mut w = world(RESERVE_MS).await;
+    w.memory.returns(vec![cand("m1", 0.9)]);
+    w.wiki.returns_partial(vec![]);
+    w.wiki.answers_before_deadline(yadgar_dial::DEADLINE_MARGIN);
+    let answer = w
+        .client
+        .recall(within(ask("borrow", 10), Duration::from_secs(1)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(answer.degraded_providers, ["wiki"]);
+    assert_eq!(urns(&answer.hits), ["m1"]);
+}

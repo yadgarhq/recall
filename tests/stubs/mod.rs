@@ -159,6 +159,10 @@ pub fn cand(urn: &str, provider_score: f64) -> Candidate {
 pub struct ProviderAnswer {
     pub result: Result<(Vec<Candidate>, bool), (Code, String)>,
     pub delay: Duration,
+    /// Answer this long before the deadline the request arrived with, in
+    /// place of `delay`: how a real provider answers when its own inner call
+    /// is cut by dial's margin (#1547).
+    pub lead: Option<Duration>,
 }
 
 pub struct ProviderStub {
@@ -175,6 +179,7 @@ impl ProviderStub {
             answer: Mutex::new(ProviderAnswer {
                 result: Ok((Vec::new(), false)),
                 delay: Duration::ZERO,
+                lead: None,
             }),
         })
     }
@@ -198,6 +203,12 @@ impl ProviderStub {
     pub fn delay(&self, delay: Duration) {
         self.answer.lock().unwrap().delay = delay;
     }
+
+    /// Answer `lead` before the deadline the request arrives with (at once
+    /// when less is left, or after `delay` when it carries none).
+    pub fn answers_before_deadline(&self, lead: Duration) {
+        self.answer.lock().unwrap().lead = Some(lead);
+    }
 }
 
 #[tonic::async_trait]
@@ -208,7 +219,12 @@ impl RetrievalProviderService for Svc<ProviderStub> {
     ) -> Result<Response<SearchResponse>, Status> {
         let guard = self.probe.enter(&request);
         let answer = self.answer.lock().unwrap().clone();
-        tokio::time::sleep(answer.delay).await;
+        let remaining = yadgar_dial::Deadline::of(&request).remaining();
+        let wait = match (answer.lead, remaining) {
+            (Some(lead), Some(left)) => left.saturating_sub(lead),
+            _ => answer.delay,
+        };
+        tokio::time::sleep(wait).await;
         guard.finish();
         match answer.result {
             Ok((candidates, partial)) => Ok(Response::new(SearchResponse {
