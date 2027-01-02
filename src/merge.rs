@@ -51,6 +51,8 @@ impl Merged {
             score,
             provider: self.provider.clone(),
             tags: self.candidate.tags.clone(),
+            anchor: self.candidate.anchor.clone(),
+            heading_path: self.candidate.heading_path.clone(),
         }
     }
 }
@@ -164,6 +166,36 @@ mod tests {
             .to_vec();
         let hits = reranked(&pool, &ranked, 10).unwrap();
         assert_eq!(hits[0].urn, "a");
+    }
+
+    /// `recall.proto` (ADR-1679): recall passes a candidate's anchor and
+    /// heading path to its hit unchanged, on the reranked and the degraded
+    /// path alike.
+    #[test]
+    fn a_hit_carries_its_candidates_anchor_and_heading_path() {
+        let section = Candidate {
+            anchor: "install".into(),
+            heading_path: vec!["Guide".into(), "Install".into()],
+            ..cand("w1", 1.0)
+        };
+        let pool = union(vec![("wiki".into(), vec![section, cand("m1", 1.0)])]);
+        let ranked: Vec<RankedDocument> = ["w1", "m1"]
+            .map(|id| RankedDocument {
+                id: id.into(),
+                score: 1.0,
+                truncated: false,
+            })
+            .to_vec();
+        for hits in [
+            reranked(&pool, &ranked, 10).unwrap(),
+            interleaved(&pool, &["wiki"], 10),
+        ] {
+            let w1 = hits.iter().find(|h| h.urn == "w1").unwrap();
+            assert_eq!(w1.anchor, "install");
+            assert_eq!(w1.heading_path, ["Guide", "Install"]);
+            let m1 = hits.iter().find(|h| h.urn == "m1").unwrap();
+            assert!(m1.anchor.is_empty() && m1.heading_path.is_empty());
+        }
     }
 
     #[test]
